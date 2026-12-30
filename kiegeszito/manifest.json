@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "SF Album segítő",
+  "version": "2.11.0",
+  "description": "Albumcélpontok, győzelmi esélyek és személyre szabott teendők a Shakes & Fidgethez.",
+  "host_permissions": ["https://hof-cache.marenga.dev/*"],
+  "background": { "scripts": ["hatter.js"] },
+  "content_scripts": [
+    {
+      "matches": ["https://sfgame.net/*", "https://*.sfgame.net/*"],
+      "js": ["hid.js"],
+      "run_at": "document_start"
+    },
+    {
+      "matches": ["https://sfgame.net/*", "https://*.sfgame.net/*"],
+      "js": ["sf-album.user.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    }
+  ],
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "sf-album@helyi.kiegeszito",
+      "strict_min_version": "140.0",
+      "data_collection_permissions": { "required": ["none"] }
+    }
+  }
+}
