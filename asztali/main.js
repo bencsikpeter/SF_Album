@@ -6,7 +6,11 @@ const path = require('node:path');
 
 const GAME = 'https://sfgame.net/';
 const APP_ID = 'helyi.sf-seged';
-const HELPER = 'sfSeged'; // ezen a néven nyitja a szkript a Részletek ablakot
+// A szkript ezeken a neveken nyitja a külön ablakait: mentett hely neve, gomb a kis ablakban, alapméret
+const PANELS = {
+  sfSeged: { name: 'seged', button: 'open', title: 'SF segéd', size: { width: 960, height: 900 } },
+  sfAlbumAblak: { name: 'album', button: 'big', title: 'SF album', size: { width: 1180, height: 860 } },
+};
 // Ezek az oldalak a játék belépéséhez kellhetnek, ezért az alkalmazásban nyílnak. Minden más a böngésződben.
 const INSIDE = ['sfgame.net', 'playa-games.com', 'steamcommunity.com', 'steampowered.com', 'accounts.google.com'];
 
@@ -23,7 +27,7 @@ const hostIn = (url, hosts) => {
 };
 
 let game = null;
-let helper = null;
+const panels = new Map(); // a nyitott külön ablakok, a PANELS kulcsai szerint
 
 // ---------- Beállítások: ablakok helye és mérete ----------
 const settingsFile = () => path.join(app.getPath('userData'), 'ablakok.json');
@@ -125,10 +129,11 @@ function createShortcut() {
 // ---------- Ablakok ----------
 function handlePopups(contents) {
   contents.setWindowOpenHandler(({ url, frameName }) => {
-    if (frameName === HELPER) {
+    const panel = PANELS[frameName];
+    if (panel) {
       return {
         action: 'allow',
-        overrideBrowserWindowOptions: { ...boundsOf('seged', { width: 960, height: 900 }), title: 'SF segéd', icon: path.join(__dirname, 'ikon.ico'), fullscreen: false, autoHideMenuBar: true, alwaysOnTop: Boolean(settings.felul) },
+        overrideBrowserWindowOptions: { ...boundsOf(panel.name, panel.size), title: panel.title, icon: path.join(__dirname, 'ikon.ico'), fullscreen: false, autoHideMenuBar: true, alwaysOnTop: Boolean(settings.felul) },
       };
     }
     if (hostIn(url, INSIDE)) return { action: 'allow', overrideBrowserWindowOptions: { autoHideMenuBar: true } };
@@ -137,10 +142,14 @@ function handlePopups(contents) {
   });
   contents.on('did-create-window', (win, { frameName }) => {
     handlePopups(win.webContents);
-    if (frameName !== HELPER) return;
-    helper = win;
-    rememberBounds(win, 'seged');
-    win.on('closed', () => { helper = null; });
+    const panel = PANELS[frameName];
+    if (!panel) return;
+    panels.get(frameName)?.destroy(); // hálózati hiba után a régi ablak már nem kapcsolódik a játékhoz
+    panels.set(frameName, win);
+    rememberBounds(win, panel.name);
+    win.on('closed', () => {
+      if (panels.get(frameName) === win) panels.delete(frameName);
+    });
   });
 }
 
@@ -173,7 +182,8 @@ function createGame() {
     if (message?.startsWith('[SF Album]')) writeLog(message.slice(11));
   });
   game.webContents.on('did-finish-load', () => {
-    if (helper || settings.reszletek) openHelper(); // újratöltés után a nyitott ablakot újra a játékhoz kötjük
+    // Újratöltés után a nyitott ablakokat újra a játékhoz kötjük.
+    for (const [id, panel] of Object.entries(PANELS)) if (panels.has(id) || (id === 'sfSeged' && settings.reszletek)) press(panel.button);
   });
   game.webContents.on('did-fail-load', (_event, code, text, url, isMainFrame) => {
     if (!isMainFrame || code === -3) return; // -3: megszakított betöltés, például gyors újratöltésnél
@@ -189,7 +199,7 @@ function press(button) {
   if (!hostIn(game.webContents.getURL(), ['sfgame.net'])) return;
   game.webContents.executeJavaScript(`document.querySelector('#sf-album')?.shadowRoot.querySelector('header .${button}')?.click()`, true).catch(() => {});
 }
-const openHelper = () => press('open');
+const openPanel = (id) => (panels.has(id) ? panels.get(id).focus() : press(PANELS[id].button));
 
 const reload = () => (hostIn(game.webContents.getURL(), INSIDE) ? game.reload() : game.loadURL(GAME));
 const zoom = (step) => {
@@ -201,7 +211,8 @@ function buildMenu() {
   Menu.setApplicationMenu(Menu.buildFromTemplate([
     { label: 'Játék', submenu: [
       { label: 'Újratöltés', accelerator: 'F5', click: reload },
-      { label: 'Részletek', accelerator: 'F2', click: () => (helper ? helper.focus() : openHelper()) },
+      { label: 'Részletek', accelerator: 'F2', click: () => openPanel('sfSeged') },
+      { label: 'Album', accelerator: 'F4', click: () => openPanel('sfAlbumAblak') },
       { label: 'Kis ablak ki/be', accelerator: 'F3', click: () => press('toggle') },
       { type: 'separator' },
       { label: 'Parancsikon az asztalra', click: createShortcut },
@@ -217,10 +228,10 @@ function buildMenu() {
         settings.reszletek = item.checked;
         saveSettings();
       } },
-      { label: 'Részletek mindig felül', type: 'checkbox', checked: Boolean(settings.felul), click: (item) => {
+      { label: 'Külön ablakok mindig felül', type: 'checkbox', checked: Boolean(settings.felul), click: (item) => {
         settings.felul = item.checked;
         saveSettings();
-        helper?.setAlwaysOnTop(item.checked);
+        for (const win of panels.values()) win.setAlwaysOnTop(item.checked);
       } },
       { type: 'separator' },
       { label: 'Fejlesztői eszközök', role: 'toggleDevTools', accelerator: 'F12' },

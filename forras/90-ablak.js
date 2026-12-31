@@ -24,7 +24,7 @@
     .new, .good { color: #8fe06a; } .new { font-weight: 700; } .mid, .warn { color: #ffc65c; } .bad { color: #ff8d7a; } .dim { color: #b7a585; }
     [hidden] { display: none !important; }
   `;
-  let helper = null; // { win, top, parts, planFor, roster, auto }
+  let helper = null; // { win, top, parts, planFor }
 
   function openHelper() {
     const win = window.open('', 'sfSeged', 'popup,width=960,height=900');
@@ -69,7 +69,7 @@
   });
   // A visszaszámlálások frissítése
   setInterval(() => {
-    if (me && (ui.open || (helper && !helper.win.closed))) scheduleRender();
+    if (me && (ui.open || helper || albumWin)) scheduleRender();
   }, 15000);
 
   const items = (texts) => el('ul', {}, ...texts.map((t) => el('li', { textContent: t })));
@@ -90,7 +90,7 @@
       swap(helper.top, el('b', { textContent: 'Várok a bejelentkezésre a játékban…' }));
       return;
     }
-    const { all, plan, dungeonList } = o;
+    const { plan, dungeonList } = o;
     swap(helper.top, el('b', { textContent: me.name }),
       ...[`${me.level}. szint${myFighter ? ` ${CLASSES[myFighter.cls].name.toLowerCase()}` : ''}`, me.mush === undefined ? null : `${me.mush} gomba`,
         me.gold === undefined ? null : `${me.gold.toLocaleString('hu')} arany`, me.thirst === undefined ? null : `${me.thirst} kalandvágy`,
@@ -106,7 +106,6 @@
     const details = {
       exped: () => renderExpedition(put), event: () => renderEvents(put, dungeonList, plan), spend: () => renderSpending(put, dungeonList, plan), stat: () => renderGold(put, dungeonList),
       gear: () => renderGear(put, dungeonList), daily: () => renderDaily(parts.daily.content), start: () => renderStart(put),
-      target: () => renderTargets(put, all), roster: () => renderRoster(parts.roster.content), auto: () => renderAuto(parts.auto.content),
       dungeon: () => renderDungeons(put, dungeonList), team: () => renderTeam(put), pets: () => renderPets(put), hell: () => renderHell(put),
       upgrade: () => renderUpgrade(put), fort: () => renderFort(put), guide: () => renderGuide(put, dungeonList), plan: () => renderPlan(put, plan), vip: () => renderVip(put, plan),
       cls: () => put('cls', items(CLASS_ADVICE), para('Saját szimuláció alapján, nem hivatalos rangsor.', 'dim')),
@@ -139,14 +138,6 @@
         el('td', { textContent: d.boss ? d.boss[0] : 'Saját tükörképed' }), el('td', { textContent: d.boss?.[2] ?? '–' }), el('td', { className: tone(d.chance), textContent: d.boss ? pct(d.chance) : '–' }))))
         : para(dungeonList.length ? 'Most mindegyik nyitott kazamatád túl erős.' : 'Nyisd meg a kazamatákat a játékban.'),
       para('Szimulált harcokból számolt becslés, néhány százalékot tévedhet.', 'dim'));
-  }
-
-  function renderTargets(put, all) {
-    const rows = targetRows(all, 10);
-    const foes = arenaFoes();
-    put('target', ...(foes.length ? [tableOf(['Aréna most', ...HEADS.slice(1)], rowsOf(foes))] : []),
-      rows.length ? tableOf(HEADS, rows) : para('Nincs a szűrőnek megfelelő célpont. Nézz meg játékosokat a Dicsőségcsarnokban.'),
-      para('A névre kattintva kimásolod, és a Dicsőségcsarnok keresőjébe illesztheted. A szűrőt a játékon lévő ablakban állíthatod.', 'dim'));
   }
 
   /** Amire ma gombát érdemes költeni: [[mi, hány gomba], …] */
