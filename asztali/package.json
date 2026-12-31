@@ -1,0 +1,24 @@
+{
+  "name": "sf-seged",
+  "productName": "SF Seged",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Asztali alkalmazás a Shakes & Fidgethez az SF Album segítővel.",
+  "main": "main.js",
+  "scripts": {
+    "epit": "node epit.mjs",
+    "start": "electron .",
+    "exe": "node epit.mjs && electron-builder --win portable"
+  },
+  "devDependencies": {
+    "electron": "45.8.3",
+    "electron-builder": "26.18.0"
+  },
+  "build": {
+    "appId": "helyi.sf-seged",
+    "directories": { "output": "kesz" },
+    "files": ["main.js", "ikon.ico", "epitett/**"],
+    "win": { "target": "portable", "signAndEditExecutable": false },
+    "portable": { "artifactName": "SF-Seged.exe" }
+  }
+}

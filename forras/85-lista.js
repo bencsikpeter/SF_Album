@@ -181,7 +181,7 @@
       const p = seen && seen.t >= roster.time ? seen : { ...roster.players.get(id), t: roster.time, listed: true };
       const miss = missingOf(p);
       const chance = p.f ? chanceOf(`p${host}/${id}`, p.f, p.t) : null;
-      if (!miss.length || p.l > cap || seen?.x || (chance !== null && chance < MIN_CHANCE)) continue;
+      if (!miss.length || p.l > cap || stillBeatsMe(seen) || stillBeatsMe(p) || (chance !== null && chance < MIN_CHANCE)) continue;
       out.push({ id, p, miss, chance });
     }
     return out;
@@ -226,10 +226,10 @@
       nodes.push(para(`${roster.players.size.toLocaleString('hu')} játékos, a lista kora: ${age(roster.time)}.${hours > 48 ? ' Ez már régi, tölts le frisset.' : ''}`, hours > 48 ? 'warn' : 'dim'));
       if (!me.book) nodes.push(para('Nyisd meg egyszer az albumodat a játékban, mert addig minden tárgyat hiányzónak számolok.', 'warn'));
       const rows = rosterTargets();
-      nodes.push(rows.length ? tableOf(HEADS, rowsOf(rows)) : para('Ezen a szinten nincs olyan játékos a listában, akinél új tárgyat találnál.'),
-        para('Kattints a névre, keress rá a Dicsőségcsarnokban, és nyisd meg a profilját: ekkor számolom ki az esélyt. Akinél 30% alatti az esélyed, vagy már kikaptál tőle, az eltűnik innen.', 'dim'));
+      nodes.push(rows.length ? tableOf(HEADS, rowsOf(rows)) : para('Ezen a szinten nincs a listában olyan játékos, akinél új tárgyat találnál.'));
+      if (rows.length) nodes.push(para('Kattints a névre, keresd meg a Dicsőségcsarnokban, és nyisd meg a profilját: ekkor számolok esélyt.', 'dim'));
     } else if (!rosterBusy && !rosterMsg[0]) {
-      nodes.push(para('Egy nyilvános, naponta frissülő listából kikeresem, kin van a legtöbb neked hiányzó tárgy. Nem kell hozzá lapoznod.'));
+      nodes.push(para('Egy nyilvános, naponta frissülő listából kikeresem, kin van a legtöbb hiányzó tárgyad.'));
     }
     c.results.replaceChildren(...nodes);
   }

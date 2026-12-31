@@ -116,60 +116,49 @@
     if (me.level < TEAM_LEVEL) return;
     const fights = teamFights();
     if (!fights.length) {
-      if (!me.shadow || !me.tower) add('tip', 'Nyisd meg egyszer a tornyot és az árnyékvilágot, hogy lássam a társaidat és az állásodat.');
+      if (!me.shadow || !me.tower) add('tip', 'Nyisd meg a tornyot és az árnyékvilágot', 'Egyszer elég, onnan látom a társaidat és az állásodat.');
       return;
     }
-    if (!team()) add('tip', 'Nyisd meg egyszer a társaid karakterlapját, hogy ki tudjam számolni az esélyeidet az árnyékvilágban.');
+    if (!team()) add('tip', 'Nyisd meg a társaid karakterlapját', 'Az árnyékvilági esélyekhez kell.');
     const best = fights[0];
     const ready = wait(me.dungeonAt) === 0;
     const lightValue = light?.boss ? (light.chance ?? 0) * (xpNext(light.boss[2]) / 5) : 0;
     if (!dungeonStop() && best.chance >= 0.05 && best.value > lightValue) {
-      add(ready ? 'now' : 'soon', `Több XP-t ér a sima kazamatánál: ${best.name} ${best.floor}. szint, ${best.boss[0]} (${pct(best.chance)}).${ready ? '' : ` Ingyen ${mins(wait(me.dungeonAt))} múlva.`}`);
+      add(ready ? 'now' : 'soon', ready ? `${best.name} (${pct(best.chance)})` : `${best.name} ${mins(wait(me.dungeonAt))} múlva`, `${best.floor}. szint, ${best.boss[0]}. Több XP-t ér a sima kazamatánál.`);
     }
     const tower = fights.find((f) => f.kind === 'tower' && f.chance >= 0.5);
-    if (tower) add('tip', `Torony ${tower.floor}. szint: ${pct(tower.chance)}. XP-t nem ad, de szintenként +1% aranyat és epikust igen.`);
+    if (tower) add('tip', `Torony: ${tower.floor}. szint (${pct(tower.chance)})`, 'XP-t nem ad, de szintenként +1% aranyat és epikust igen.');
     const gift = mateGear().find((r) => r.where === 'Hátizsák');
-    if (gift) add('now', `Add oda ${MATE_TO[gift.i]} a hátizsákodból: ${SLOT_NAMES[gift.slot].toLowerCase()}, kb. +${Math.round(gift.gain * 100)}% harci erő neki.`);
+    if (gift) add('now', `Add ${MATE_TO[gift.i]}: ${SLOT_NAMES[gift.slot].toLowerCase()} (+${Math.round(gift.gain * 100)}%)`, `A hátizsákodban van: ${itemText(gift.item)}.`);
   }
 
   function renderTeam(put) {
-    if (me.level < TEAM_LEVEL && !me.shadow?.some((v) => v >= 0)) {
-      put('team', para(`A torony a ${TEAM_LEVEL}. szint körül, az első kilenc kazamata után nyílik, az árnyékvilág utána. Addig itt nincs teendőd.`, 'dim'));
-      return;
-    }
     const fights = teamFights();
     const squad = team();
     const nodes = [];
-    if (!squad) nodes.push(para('Még nem láttam a társaidat. Nyisd meg a tornyot, és ott mindhárom társ karakterlapját.', 'warn'));
-    if (!me.shadow) nodes.push(para('Még nem láttam az árnyékvilágot. Nyisd meg a kazamatákat, és válts át rá.', 'warn'));
-    if (dungeonStop()) nodes.push(para(`Kazamatastop: a ${STOP.to}. szintig ezeket is tedd félre, ha hosszú távra tervezel. A toronyra ez nem vonatkozik, mert az nem ad XP-t.`, 'warn'));
+    if (!squad) nodes.push(para('Nyisd meg a tornyot, és ott mindhárom társ karakterlapját.', 'warn'));
+    if (!me.shadow) nodes.push(para('Nyisd meg a kazamatákat, és válts át az árnyékvilágra.', 'warn'));
+    if (dungeonStop()) nodes.push(para(`Kazamatastop a ${STOP.to}. szintig: ezeket is tartogasd, a tornyot nem kell.`, 'warn'));
     const full = xpNext(me.level);
-    if (fights.length) {
-      const best = fights[0];
-      if (!dungeonStop() && best.chance >= 0.01 && best.xp) nodes.push(para(`Ezt próbáld először: ${best.name}, ${best.boss[0]} (${pct(best.chance)}).`, 'good'));
-      nodes.push(tableOf(['Hol', 'Következő ellenfél', 'Szint', 'Esély', 'XP'], fights.slice(0, 15).map((f) => el('tr', {}, el('td', { textContent: `${f.name} ${f.floor}/${f.of}` }),
-        el('td', { textContent: `${f.boss[0]} (${CLASSES[f.boss[1]].name.toLowerCase()})` }), el('td', { textContent: f.boss[2] }),
-        el('td', { className: tone(f.chance), textContent: pct(f.chance) }), el('td', { textContent: f.xp ? (f.xp > full ? `kb. ${(f.xp / full).toFixed(1).replace('.', ',')}× a mostani szinted` : `${share(f.xp / full)} szint`) : 'arany, epikus' })))));
-    } else if (me.shadow) nodes.push(para('Most nincs nyitott harcod a toronyban, az árnyékvilágban vagy a Forgószélben.'));
+    const real = fights.filter((f) => f.chance === null || f.chance >= 0.01).slice(0, 6);
+    if (real.length) {
+      nodes.push(tableOf(['Hol', 'Ellenfél', 'Esély', 'XP'], real.map((f) => el('tr', {}, el('td', { textContent: `${f.name.replace('Árnyék: ', '')} ${f.floor}/${f.of}` }),
+        el('td', { textContent: f.boss[0], title: `${f.boss[2]}. szint, ${CLASSES[f.boss[1]].name.toLowerCase()}` }),
+        el('td', { className: tone(f.chance), textContent: pct(f.chance) }), el('td', { textContent: f.xp ? (f.xp > full ? `${(f.xp / full).toFixed(1).replace('.', ',')} szint` : `${share(f.xp / full)} szint`) : 'arany, epikus' })))));
+    } else if (me.shadow) nodes.push(para('Most nincs olyan harc, amit megnyerhetsz.'));
+    if (fights.length > real.length) nodes.push(para(`${fights.length - real.length} harcra még nincs esélyed, azokat nem mutatom.`, 'dim'));
     if (squad) {
-      nodes.push(el('b', { textContent: 'A társaid' }), tableOf(['Társ', 'Szint', 'Életerő', 'Páncél', 'Leggyengébb darab'], MATES.map((name, i) => {
-        const worn = itemsOf(mateEquip(i));
-        const worst = SLOT_NAMES.map((slot, k) => ({ slot, q: itemType(worn[k]) ? worn[k][17] : 0 })).filter((_, k) => k !== 9).sort((a, b) => a.q - b.q)[0];
-        return el('tr', {}, el('td', { textContent: name }), el('td', { textContent: squad[i].lvl }), el('td', { textContent: squad[i].hp.toLocaleString('hu') }), el('td', { textContent: squad[i].armor.toLocaleString('hu') }),
-          el('td', { className: worst.q ? '' : 'bad', textContent: worst.q ? `${worst.slot} (minőség ${worst.q}${me.maxQ ? ` / ${me.maxQ}` : ''})` : `${worst.slot}: üres!` }));
-      })));
-      const tip = mateAdvice(fights);
-      if (tip) {
-        const [top] = tip.rows;
-        const word = top.name === 'Te' ? 'Magadat erősítsd először' : `Először ${top.name} felszerelését javítsd`;
-        nodes.push(para(top.chance > tip.target.chance + 0.03 ? `${word}: 15% erősödéssel ${tip.target.boss[0]} ellen kb. ${pct(tip.target.chance)} → ${pct(top.chance)}.` : 'Most egyetlen társ erősítése sem hozna sokat. Előbb szint és tulajdonságok.', 'good'));
-      }
-      const gear = mateGear().slice(0, 6);
+      // Csak a biztosan üres helyet jelezzük: ha egy tárgy ott van, de a minősége ismeretlen, az nem üres.
+      const empty = MATES.map((name, i) => [name, SLOT_NAMES.filter((_, k) => k !== 9 && !itemType(itemsOf(mateEquip(i))[k]))]).filter(([, slots]) => slots.length);
+      if (empty.length) nodes.push(para(`Üres helyek: ${empty.map(([name, slots]) => `${name} (${slots.length > 3 ? `${slots.length} hely` : slots.join(', ').toLowerCase()})`).join(', ')}.`, 'bad'));
+      const [top] = mateAdvice(fights)?.rows ?? [];
+      if (top) nodes.push(para(`Kit erősíts: ${top.name === 'Te' ? 'magadat' : top.name}.`, 'good'));
+      const gear = mateGear().slice(0, 4);
       if (gear.length) {
-        nodes.push(el('b', { textContent: 'Ezt add a társaidnak' }), tableOf(['Kinek', 'Mit', 'Honnan', 'Javulás'], gear.map((r) => el('tr', { className: 'text' }, el('td', { textContent: r.name }),
-          el('td', { textContent: `${SLOT_NAMES[r.slot]}: ${itemText(r.item)}` }), el('td', { textContent: r.gold ? `${r.where}, ${r.gold.toLocaleString('hu')} arany` : r.where }), el('td', { className: 'good', textContent: `+${Math.round(r.gain * 100)}%` })))));
+        nodes.push(tableOf(['Kinek add', 'Mit', 'Honnan', 'Javulás'], gear.map((r) => el('tr', { title: itemText(r.item) }, el('td', { textContent: r.name }),
+          el('td', { textContent: SLOT_NAMES[r.slot] }), el('td', { textContent: r.gold ? `${r.where}, ${r.gold.toLocaleString('hu')} arany` : r.where }), el('td', { className: 'good', textContent: `+${Math.round(r.gain * 100)}%` })))));
       }
     }
-    nodes.push(para('Az esélyek szimulált harcokból jönnek, pár százalékot tévedhetnek. Az adatok és a harcszabályok forrása: SFTools és sf-api. Zsombey tippje: az árnyékvilág epikusait add a társaidra, és csak utána menj a toronyba.', 'dim'));
+    nodes.push(para('Szimulált harcokból számolva, pár százalékot tévedhet. Források: SFTools, sf-api, Zsiszkord.', 'dim'));
     put('team', ...nodes);
   }

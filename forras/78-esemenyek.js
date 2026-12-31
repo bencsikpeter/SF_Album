@@ -107,31 +107,33 @@
     return rows;
   }
 
+  // Eseményenként a teendő pár szóban
+  const EVENT_SHORT = {
+    [EV.XP]: 'kalandvágyat költs', [EV.GOLD]: 'aranyra játssz', [EV.TOILET]: '2 tárgy a mosdóba', [EV.PETS]: 'etess 9-ig', [EV.FORT]: 'képezz katonákat', [EV.SOULS]: 'ürítsd a lélekkitépőt',
+    [EV.WITCH]: 'tárgyat a boszorkánynak', [EV.SAND]: 'most vegyél homokórát', [EV.FORGE]: 'bontsd a tárgyakat', [EV.SHOP]: 'most frissíts boltot', [EV.EPICQUEST]: '100 kalandvágy', [EV.LUCK]: 'kockázz és pörgess',
+    [EV.BEER]: 'idd meg az ingyen sört', [EV.PIECEWORK]: 'ugord át a várakozást', [EV.LUCKY]: 'pörgess', [EV.MUSH]: 'gombát most vegyél', [EV.BLACKGEM]: 'bányássz folyamatosan', [EV.RUMBLE]: 'arénázz aranyért',
+  };
   function eventTodo(add, spend) {
     for (const bit of activeEvents()) {
       const [name, from, , tip] = EVENT_INFO[bit];
-      if (me.level >= from && bit !== EV.SALE && bit !== EV.VALENTINE) add('now', `${name}: ${tip(spend)}`);
+      if (me.level >= from && EVENT_SHORT[bit]) add('now', `${name}: ${EVENT_SHORT[bit]}`, tip(spend));
     }
   }
 
   function renderEvents(put, dungeonList, plan) {
     const nodes = [];
     const active = activeEvents();
-    if (me.events === undefined) nodes.push(para('Még nem láttam, van-e esemény. Töltsd újra a játékot, és lépj be.'));
-    else if (!active.length) nodes.push(para('Most nincs esemény. Általában hétvégén futnak, és vasárnap éjfélkor érnek véget. Előre nem látom, melyik jön.'));
-    else {
-      nodes.push(para(`Most fut${me.eventsEnd ? `, még ${mins(wait(me.eventsEnd))}` : ''}:`, 'good'), tableOf(['Esemény', 'Mit ad', 'Neked most'], active.map((bit) => {
-        const [name, from, what, tip] = EVENT_INFO[bit];
-        return el('tr', { className: 'text' }, el('td', { textContent: name }), el('td', { textContent: what }),
-          el('td', { className: me.level >= from ? 'good' : 'dim', textContent: me.level >= from ? tip(spending(dungeonList, plan)) : `Neked még nem számít, csak a ${from}. szinttől.` }));
+    if (active.length) {
+      nodes.push(tableOf(['Most fut', 'Neked most'], active.map((bit) => {
+        const [name, from, what] = EVENT_INFO[bit];
+        return el('tr', { title: what }, el('td', { textContent: name }), el('td', { className: me.level >= from ? 'good' : 'dim', textContent: me.level >= from ? EVENT_SHORT[bit] ?? '–' : `csak a ${from}. szinttől` }));
       })));
-    }
+    } else nodes.push(para('Most nincs esemény. Általában hétvégén futnak.'));
     if (me.raw.save) {
       const cls = { most: 'good', várj: 'mid', mindegy: 'dim' };
       const rows = timing(dungeonList, plan);
-      if (rows.length) nodes.push(el('b', { textContent: 'Mit üss most, és mit tartogass?' }), tableOf(['Mi', 'Mikor', 'Miért'], rows.map(([what, when, why]) => el('tr', { className: 'text' },
-        el('td', { textContent: what }), el('td', { className: cls[when], textContent: when }), el('td', { textContent: why })))));
+      if (rows.length) nodes.push(tableOf(['Mit', 'Mikor'], rows.map(([what, when, why]) => el('tr', { title: why }, el('td', { textContent: what }), el('td', { className: cls[when], textContent: when })))));
     }
-    nodes.push(para('Az események hatása a hivatalos súgóból van, az XP-képletek közösségi mérések. A kazamatastop és az állatok halasztása Zsombey útmutatóiból való, a többi „várj” az én következtetésem.', 'dim'));
+    nodes.push(para('Vidd az egeret egy sorra, és kiírja az indokot. Források: hivatalos súgó, Zsombey útmutatói; a többi „várj” saját következtetés.', 'dim'));
     put('event', ...nodes);
   }
