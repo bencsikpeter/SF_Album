@@ -10,9 +10,9 @@
 // @noframes
 // ==/UserScript==
 
-// Csak olvassa a játékhoz amúgy is megérkező válaszokat: saját kérést nem küld,
-// nem kattint és nem támad. Minden adat a böngészőben marad.
-// Kivétel: a „Lista letöltése” gombra a kiegészítő egy nyilvános játékoslistát tölt le (nem a játékszerverről).
+// Alapból csak olvassa a játékhoz amúgy is megérkező válaszokat. Minden adat a böngészőben marad.
+// Két kivétel van: a „Lista letöltése” gomb egy nyilvános játékoslistát tölt le (nem a játékszerverről), a bekapcsolt automata
+// albumtámadás (87-tamadas.js) pedig ugyanezt a listát tölti le, valamint ranglistát és profilokat néz meg és támad a játékszerveren.
 // Az album- és tárgyformátum forrása: github.com/the-marenga/sf-api (MIT).
 (() => {
   'use strict';

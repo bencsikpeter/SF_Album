@@ -65,16 +65,17 @@
     }
   };
 
-  const ui = Object.assign({ x: 12, y: 12, open: true, chance: 0, level: 0, listLevel: 0 }, load('ui', {}));
+  const ui = Object.assign({ x: 12, y: 12, open: true, chance: 0, level: 0, listLevel: 0, autoChance: 80, autoNew: 1, autoMax: 10, album: false, cards: {} }, load('ui', {}));
   let host = null;
   // { name, level, book (nyers) | null, extra: [pozíciók], raw: {save, equip, potions}, ... élő értékek }
   let me = null;
   let myFighter = null;
   let mySig = '';
   let owned = new Set();
-  // azonosító -> { n: név, l: szint, g: klán, t: idő, i: tárgyak, f: harcos, x: vereség ideje }
+  // azonosító -> { n: név, l: szint, g: klán, t: idő, i: tárgyak, f: harcos, x: vereség ideje, xs: az akkori erőd }
   let players = {};
   let lastSeen = null;
+  let arenaSeen = ''; // melyik karakternél jött már friss arénaadat ebben a betöltésben
 
   const meKey = () => `${host}:me:${me.name}`;
   const saveMe = () => store(meKey(), me);
@@ -87,6 +88,9 @@
     myFighter = me?.raw?.save ? buildFighter(me.raw.save, me.raw.equip, me.raw.potions, serverNow()) : null;
     mySig = JSON.stringify(myFighter);
   }
+  // Akitől kikaptál, azt addig nem ajánljuk, amíg a tulajdonságaid összege nem nőtt legalább 10%-ot.
+  const strength = () => (myFighter ? myFighter.attrs.reduce((sum, v) => sum + v, 0) : 0);
+  const stillBeatsMe = (p) => Boolean(p?.x) && strength() < (p.xs ?? 0) * 1.1;
   const missingOf = (p) => p.i.filter((pos) => !owned.has(pos));
   function savePlayers() {
     const ids = Object.keys(players);
@@ -116,6 +120,7 @@
       changed = true;
     }
     if (!me || u.host !== host) return;
+    noteSession(data);
 
     if (num(data.timestamp) > 1e9) me.offset = num(data.timestamp) - Date.now() / 1000;
     if (readLive(data)) changed = true;
@@ -130,7 +135,7 @@
           i: parseEquipment(data.otherplayersaveequipment),
           f: buildFighter(data.otherplayersavecharacter, data.otherplayersaveequipment, data.otherplayersavepotions, serverNow()),
         };
-        if (players[s[1]]?.x) p.x = players[s[1]].x;
+        if (players[s[1]]?.x) Object.assign(p, { x: players[s[1]].x, xs: players[s[1]].xs });
         players[s[1]] = p;
         lastSeen = s[1];
         savePlayers();
@@ -147,8 +152,10 @@
           // Album nélkül a győzelem semmit sem gyűjt be.
           if (me.book) me.extra = [...new Set([...me.extra, ...p.i])];
           delete p.x;
+          delete p.xs;
         } else {
           p.x = Date.now();
+          p.xs = strength();
         }
         savePlayers();
         rebuildOwned();
@@ -211,6 +218,7 @@
     const ar = list('arena');
     if (ar) {
       Object.assign(me, { arenaAt: ar[0], arenaXp: ar[1], arenaIds: ar.slice(2, 5).filter((id) => id > 0) });
+      arenaSeen = meKey();
       changed = true;
     }
     // Boltok, hátizsák, erőd: nyersen tároljuk, a 75-ös rész értelmezi.

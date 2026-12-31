@@ -10,9 +10,9 @@
 // @noframes
 // ==/UserScript==
 
-// Csak olvassa a játékhoz amúgy is megérkező válaszokat: saját kérést nem küld,
-// nem kattint és nem támad. Minden adat a böngészőben marad.
-// Kivétel: a „Lista letöltése” gombra a kiegészítő egy nyilvános játékoslistát tölt le (nem a játékszerverről).
+// Alapból csak olvassa a játékhoz amúgy is megérkező válaszokat. Minden adat a böngészőben marad.
+// Két kivétel van: a „Lista letöltése” gomb egy nyilvános játékoslistát tölt le (nem a játékszerverről), a bekapcsolt automata
+// albumtámadás (87-tamadas.js) pedig ugyanezt a listát tölti le, valamint ranglistát és profilokat néz meg és támad a játékszerveren.
 // Az album- és tárgyformátum forrása: github.com/the-marenga/sf-api (MIT).
 (() => {
   'use strict';
@@ -1676,16 +1676,17 @@
     }
   };
 
-  const ui = Object.assign({ x: 12, y: 12, open: true, chance: 0, level: 0, listLevel: 0 }, load('ui', {}));
+  const ui = Object.assign({ x: 12, y: 12, open: true, chance: 0, level: 0, listLevel: 0, autoChance: 80, autoNew: 1, autoMax: 10, album: false, cards: {} }, load('ui', {}));
   let host = null;
   // { name, level, book (nyers) | null, extra: [pozíciók], raw: {save, equip, potions}, ... élő értékek }
   let me = null;
   let myFighter = null;
   let mySig = '';
   let owned = new Set();
-  // azonosító -> { n: név, l: szint, g: klán, t: idő, i: tárgyak, f: harcos, x: vereség ideje }
+  // azonosító -> { n: név, l: szint, g: klán, t: idő, i: tárgyak, f: harcos, x: vereség ideje, xs: az akkori erőd }
   let players = {};
   let lastSeen = null;
+  let arenaSeen = ''; // melyik karakternél jött már friss arénaadat ebben a betöltésben
 
   const meKey = () => `${host}:me:${me.name}`;
   const saveMe = () => store(meKey(), me);
@@ -1698,6 +1699,9 @@
     myFighter = me?.raw?.save ? buildFighter(me.raw.save, me.raw.equip, me.raw.potions, serverNow()) : null;
     mySig = JSON.stringify(myFighter);
   }
+  // Akitől kikaptál, azt addig nem ajánljuk, amíg a tulajdonságaid összege nem nőtt legalább 10%-ot.
+  const strength = () => (myFighter ? myFighter.attrs.reduce((sum, v) => sum + v, 0) : 0);
+  const stillBeatsMe = (p) => Boolean(p?.x) && strength() < (p.xs ?? 0) * 1.1;
   const missingOf = (p) => p.i.filter((pos) => !owned.has(pos));
   function savePlayers() {
     const ids = Object.keys(players);
@@ -1727,6 +1731,7 @@
       changed = true;
     }
     if (!me || u.host !== host) return;
+    noteSession(data);
 
     if (num(data.timestamp) > 1e9) me.offset = num(data.timestamp) - Date.now() / 1000;
     if (readLive(data)) changed = true;
@@ -1741,7 +1746,7 @@
           i: parseEquipment(data.otherplayersaveequipment),
           f: buildFighter(data.otherplayersavecharacter, data.otherplayersaveequipment, data.otherplayersavepotions, serverNow()),
         };
-        if (players[s[1]]?.x) p.x = players[s[1]].x;
+        if (players[s[1]]?.x) Object.assign(p, { x: players[s[1]].x, xs: players[s[1]].xs });
         players[s[1]] = p;
         lastSeen = s[1];
         savePlayers();
@@ -1758,8 +1763,10 @@
           // Album nélkül a győzelem semmit sem gyűjt be.
           if (me.book) me.extra = [...new Set([...me.extra, ...p.i])];
           delete p.x;
+          delete p.xs;
         } else {
           p.x = Date.now();
+          p.xs = strength();
         }
         savePlayers();
         rebuildOwned();
@@ -1822,6 +1829,7 @@
     const ar = list('arena');
     if (ar) {
       Object.assign(me, { arenaAt: ar[0], arenaXp: ar[1], arenaIds: ar.slice(2, 5).filter((id) => id > 0) });
+      arenaSeen = meKey();
       changed = true;
     }
     // Boltok, hátizsák, erőd: nyersen tároljuk, a 75-ös rész értelmezi.
@@ -1878,8 +1886,43 @@
     }
   };
 
+  // A játék legutóbbi kérésének formája (cím, fejlécek). Csak az automata támadás használja, és csak a memóriában él.
+  let gameRequest = null; // { url, headers: [[név, érték]], credentials }
+  let oddRequest = ''; // ha a játék nem az ismert formában kérdez, itt látszik, hogyan
+  const gameFetch = window.fetch.bind(window);
+  function noteRequest(url, method, headers, credentials) {
+    const req = new URL(url).searchParams.get('req') ?? '';
+    // A bejelentkezés még a régi azonosítóval megy ki, abból nem lehet mintát venni.
+    if (!GAME_URL.test(url)) return;
+    if (/login|create/i.test(req)) {
+      gameRequest = null; // karakterváltáskor a régi karakter azonosítóival többé nem mehet ki kérés
+      return;
+    }
+    if (!/\/cmd\.php/i.test(url) || method.toUpperCase() !== 'GET' || !req) {
+      oddRequest = `${method.toUpperCase()} ${new URL(url).pathname}`;
+      return;
+    }
+    if (!gameRequest) console.info('[SF Album] kérésforma:', method.toUpperCase(), new URL(url).pathname, [...new URL(url).searchParams.keys()].join(), '| fejlécek:', headers.map(([k]) => k).join());
+    gameRequest = { url, headers, credentials };
+  }
+  /** Ha a szerver új azonosítót ad, a mintában is azt használjuk. */
+  function noteSession(data) {
+    if (!gameRequest) return;
+    if (data.cryptoid) {
+      const url = new URL(gameRequest.url);
+      url.searchParams.set('sid', data.cryptoid);
+      gameRequest.url = url.href;
+    }
+    if (data.sessionid) gameRequest.headers = gameRequest.headers.map(([k, v]) => [k, k.toLowerCase() === 'pg-session' ? data.sessionid : v]);
+  }
+
   window.fetch = new Proxy(window.fetch, {
     async apply(target, self, args) {
+      try {
+        const [input, init = {}] = args;
+        noteRequest(new URL(input?.url ?? input, location.href).href, init.method ?? input?.method ?? 'GET',
+          [...new Headers(init.headers ?? input?.headers)], init.credentials ?? input?.credentials ?? 'same-origin');
+      } catch { /* a játékot semmi esetre se zavarjuk */ }
       const response = await target.apply(self, args);
       if (GAME_URL.test(response.url)) {
         response.clone().text().then((t) => safeHandle(response.url, t), () => {});
@@ -1891,7 +1934,10 @@
   const xhrOpen = XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open = function (method, url, ...rest) {
     const full = new URL(url, location.href).href;
+    this.sfAlbumHeaders = null;
     if (GAME_URL.test(full)) {
+      const headers = this.sfAlbumHeaders = [];
+      this.addEventListener('loadstart', () => noteRequest(full, method, headers, this.withCredentials ? 'include' : 'same-origin'), { once: true });
       this.addEventListener('load', () => {
         try {
           const r = this.response;
@@ -1901,6 +1947,11 @@
       }, { once: true });
     }
     return xhrOpen.call(this, method, url, ...rest);
+  };
+  const xhrHeader = XMLHttpRequest.prototype.setRequestHeader;
+  XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
+    this.sfAlbumHeaders?.push([name, value]);
+    return xhrHeader.call(this, name, value);
   };
 
   // ---------- Esélyek ----------
@@ -2038,9 +2089,10 @@
   const ALBUM_BY_LEVEL = [[10, 25, 30], [15, 30, 35], [20, 35, 40], [25, 40, 45], [50, 50, 65], [105, 65, 65], [200, 70, 70], [300, 80, 80], [350, 90, 90], [580, 100, 100]];
   const albumExpected = () => ALBUM_BY_LEVEL.findLast(([from]) => me.level >= from);
   const albumCount = () => Math.max(me.bookCount ?? 0, owned.size);
+  /** Teendők sürgősség szerint: { kind: 'now' | 'soon' | 'tip', short: ez látszik mindig, text: az indoklás, kattintásra }. */
   function todo(targetList, dungeonList, plan) {
-    const out = []; // [sürgősség: 'now' | 'soon' | 'tip', szöveg]
-    const add = (kind, text) => out.push([kind, text]);
+    const out = [];
+    const add = (kind, short, text, first = false) => out.push({ kind, short, text, first });
     const lvl = me.level;
     const spend = spending(dungeonList, plan);
     const vipActive = spend.vip;
@@ -2051,18 +2103,16 @@
     const hold = pausing && !late;
 
     if (pausing) {
-      add('now', late
-        ? `Album: ${albumCount()}/${ALBUM_GOAL} tárgy. Közeleg az éjfél, ezért most költsd el a kalandvágyat, mert ami marad, elveszik.`
-        : `ÁLLJ MEG a küldetésekkel, és töltsd az albumot: ${albumCount()}/${ALBUM_GOAL} tárgy (kb. 25%). A küldetések utána több XP-t adnak. Este 10 körül akkor is kezdd el őket, ha nem lett meg a cél.`);
+      if (late) add('now', 'Költsd el a kalandvágyat éjfélig', 'Ami éjfélkor marad, elveszik.');
+      else add('now', `Ne küldetésezz: album ${albumCount()}/${ALBUM_GOAL}`, 'Előbb töltsd az albumot kb. 25%-ig, mert utána minden küldetés több XP-t ad. Este 10 körül akkor is kezdd el őket, ha nincs meg.');
     }
 
     if (me.mount && (!me.mount.kind || (me.mount.end && me.mount.end < serverNow()))) {
-      add('now', plan.starter === 'plan' && lvl <= 20
-        ? 'Nincs hátasod. A Starter Packban 4 hét legjobb hátas van: expedíció előtt vedd meg, mert megduplázza a jutalmat.'
-        : vipActive ? 'Nincs hátasod. A VIP alatt két ingyenes jár: vedd ki a legjobbat, mielőtt expedícióra mész.'
-          : `Nincs hátasod. A legjobb ${MOUNT_COST} gomba 14 napra, és duplázza az expedíciós jutalmat. ${(me.mush ?? 0) >= MOUNT_COST ? 'Neked most ez az első, amire gomba menjen.' : `Most ${me.mush ?? 0} gombád van, erre gyűjts.`}`);
+      const canBuy = vipActive || (plan.starter === 'plan' && lvl <= 20) || (me.mush ?? 0) >= MOUNT_COST;
+      add('now', canBuy ? 'Vedd ki a legjobb hátast' : `Gyűjts hátasra: ${me.mush ?? 0}/${MOUNT_COST} gomba`,
+        `Megduplázza az expedíciós jutalmat. ${plan.starter === 'plan' && lvl <= 20 ? 'A Starter Packban 4 hétre benne van.' : vipActive ? 'A VIP alatt két ingyenes jár.' : `${MOUNT_COST} gomba 14 napra.`}`);
     } else if (me.mount?.end && wait(me.mount.end) < 86400) {
-      add('soon', `A hátasod ${mins(wait(me.mount.end))} múlva lejár, hosszabbítsd meg.`);
+      add('soon', `Hátas lejár: ${mins(wait(me.mount.end))}`, 'Hosszabbítsd meg, mielőtt expedícióra mész.');
     }
 
     if (me.arenaXp !== undefined) {
@@ -2070,64 +2120,68 @@
       const ready = wait(me.arenaAt) === 0;
       const best = targetList.find((t) => t.chance >= 0.5);
       if (left > 0 && lvl >= 10 && !hold) {
-        add(ready ? 'now' : 'soon', `Aréna: ma még ${left} győzelem ad XP-t. ${ready ? 'Most támadhatsz.' : `Ingyen ${mins(wait(me.arenaAt))} múlva.`} XP csak az aréna három ellenfeléért jár.`);
+        const foe = arenaFoes().filter((f) => f.chance !== null).sort((a, b) => b.chance - a.chance)[0];
+        add(ready ? 'now' : 'soon', ready ? `Aréna: ${foe ? `${foe.p.n} (${pct(foe.chance)})` : `még ${left} győzelem`}` : `Aréna ${mins(wait(me.arenaAt))} múlva`,
+          `Ma még ${left} győzelem ad XP-t, és csak az aréna három ellenfele ellen.`);
       } else if (best && me.book) {
-        add(ready ? 'now' : 'soon', `Album: támadd meg ${best.p.n} játékost (${pct(best.chance)}, ${best.miss.length} új tárgy). ${ready ? 'Most ingyen megy.' : `Ingyen ${mins(wait(me.arenaAt))} múlva.`}`);
+        add(ready ? 'now' : 'soon', ready ? `Támadd meg: ${best.p.n} (${best.miss.length} új)` : `Album ${mins(wait(me.arenaAt))} múlva: ${best.p.n}`, `${pct(best.chance)} eséllyel nyersz, és ${best.miss.length} új tárgy kerül az albumodba.`);
       }
       if (!ready && best && me.book && best.value >= (hold ? 3 : spend.need) && me.mush > MOUNT_COST) {
-        add('tip', `Album gombáért: ${best.p.n} ellen kb. ${best.value.toFixed(1)} új tárgy várható 1 gombáért, ez most többet ér egy sörnél.`);
+        add('tip', `Gombáért is megéri: ${best.p.n}`, `Kb. ${best.value.toFixed(1).replace('.', ',')} új tárgy várható 1 gombáért, ez most többet ér egy sörnél.`);
       }
     }
-    if (lvl >= 10 && !me.book) add('now', 'A 10. szinten megkaptad az albumot. Nyisd meg egyszer, hogy lássam, mi van már benne.');
-    if (lvl < 10) add('tip', 'Most csak a 10. szintig menj, rövid expedíciókkal. 8 arénaharc az elején megéri. A 10. szinten megállsz, és az albumot töltöd.');
+    if (lvl >= 10 && !me.book) add('now', 'Nyisd meg az albumot', 'Egyszer elég. Addig minden tárgyat hiányzónak számolok.');
+    if (lvl < 10) add('tip', 'Menj a 10. szintig', 'Rövid expedíciókkal. A 10. szinten állj meg, és töltsd az albumot.');
 
     const d = dungeonList.find((x) => x.chance !== null);
     if (d && !hold) {
       const ready = wait(me.dungeonAt) === 0;
-      const where = `${d.name} ${d.floor}. szint, ${d.boss[0]} (${pct(d.chance)})`;
-      if (dungeonStop()) add('tip', `Kazamatastop: hosszú távon jobb, ha a ${STOP.to}. szintig félreteszed a kazamatákat. Az indoka az „Események” részben van.`);
-      else if (d.chance < 0.01) add('tip', `Kazamata: most mindegyik túl erős. A legközelebbi: ${where}. Előbb szint, felszerelés és statok.`);
-      else if (ready) add('now', `Kazamata: ${where}. ${d.chance >= 0.5 ? 'Az óránkénti ingyenes próbával vidd előre.' : 'Óránként egy próba ingyenes, úgyhogy kis esélynél is próbáld meg.'}`);
-      else add('soon', `Kazamata ${mins(wait(me.dungeonAt))} múlva ingyen: ${where}.`);
+      const where = `${d.floor}. szint, ${d.boss[0]}.`;
+      if (dungeonStop()) add('tip', `Kazamatát ne üss a ${STOP.to}. szintig`, 'Kazamatastop: hosszú távon így több XP-t hoznak a napi expedíciók.');
+      else if (d.chance < 0.01) add('tip', 'Kazamata: mind túl erős', `A legközelebbi: ${d.name}, ${where} Előbb szint és felszerelés.`);
+      else add(ready ? 'now' : 'soon', ready ? `Kazamata ${pct(d.chance)}: ${d.name}` : `Kazamata ${mins(wait(me.dungeonAt))} múlva`, `${d.name}, ${where} Óránként egy próba ingyenes, ezért kis esélynél is megéri.`);
     }
     teamTodo(add, d);
 
     const roads = expRunning() ? freshAdvice() : null;
-    if (roads) add('now', `Expedíció: ${roads[0].pos}. lehetőség (${thingName(roads[0].id)}).`);
+    if (roads) add('now', `Válaszd: ${roads[0].pos}. ${thingName(roads[0].id)}`, `Várható végső hősiesség: ${Math.round(roads[0].hero)}. A cél 40.`, true);
     const offer = rankOffers()[0];
     if (hold) {
       // a szünet alatt nem küldjük a fogadóba
     } else if (me.thirst > 0 && !roads) {
-      add('now', `Fogadó: ${me.thirst} kalandvágyad maradt. ${lvl >= 490 ? 'Menj expedícióra, és aranyra játssz: kevés találkozásos feladat, kulcsok, két láda.' : 'Menj expedícióra, és célozz 40 hősiességre.'}${offer && !expRunning() ? ` Ezt indítsd: ${offer.pos}. ${targetName(offer.target)}.` : ''} Közben arénázhatsz és kazamatázhatsz is.`);
+      add('now', offer && !expRunning() ? `Expedíció: ${offer.pos}. ${targetName(offer.target)}` : `Fogadó: ${me.thirst} kalandvágy maradt`,
+        `${me.thirst} kalandvágyad van. ${expMode() === 'gold' ? 'Aranyra játssz: két kulcs, két láda.' : 'Célozz 40 hősiességre.'}`);
     } else if (me.beerMax && me.beers < me.beerMax) {
       const left = me.beerMax - me.beers;
-      if (vipActive) add('now', `Igyál sört: a VIP miatt ingyen van, ma még ${left} db (+${left * 20} kalandvágy).`);
-      else if (spend.beers > 0) add('now', `Ma még ${spend.beers} sört érdemes innod. 1 sör = a mostani szinted ${share(spend.beer)} része, és így a gombád 28 napig kitart.`);
-      else add('tip', `Ma már ne vegyél sört: ${me.mush ?? 0} gombából napi ${spend.sustainable} fér bele. Éjfélkor újra lesz 100 kalandvágyad.`);
+      if (vipActive) add('now', `Igyál meg ${left} ingyen sört`, `A VIP miatt ingyen van, összesen +${left * 20} kalandvágy.`);
+      else if (spend.beers > 0) add('now', `Igyál ${spend.beers} sört`, `1 sör a szinted ${share(spend.beer)} része, és így a gombád 28 napig kitart.`);
+      else add('tip', 'Ma már ne vegyél sört', `${me.mush ?? 0} gombából napi ${spend.sustainable} fér bele.`);
     } else if (me.beerMax) {
-      add('tip', 'Kalandvágy és sör is elfogyott. Lefekvés előtt állj be a városőrségbe (max. 10 óra) aranyért.');
+      add('tip', 'Éjszakára: városőrség', 'Elfogyott a kalandvágy és a sör is. 10 óra őrködés aranyat hoz.');
     }
 
     if (plan.starter === 'plan') {
-      if (lvl > 20) add('tip', 'A Starter Pack csak a 20. szintig vehető meg, erről már lecsúsztál. Állítsd át a tervben.');
-      else if (lvl >= 17) add('now', 'A Starter Pack csak a 20. szintig (azzal bezárólag) vehető meg. Ne csússz le róla!');
+      if (lvl > 20) add('tip', 'Starter Pack: már nem vehető', 'Csak a 20. szintig lehetett. Állítsd át a „Csomagok” kártyán.');
+      else if (lvl >= 17) add('now', 'Vedd meg a Starter Packot', 'Csak a 20. szintig kapható.');
     }
     if (plan.fortress === 'plan') {
-      if (lvl > 100) add('tip', 'A Fortress Pack csak a 100. szintig vehető meg. Állítsd át a tervben.');
-      else if (lvl >= 90) add('now', 'A Fortress Pack csak a 100. szintig vehető meg. Most vedd meg!');
-      else if (lvl >= 25) add('now', `${me.fort?.[0] ? 'Áll az erődöd: v' : 'Építsd meg az erőd 1. szintjét, aztán v'}edd meg a Fortress Packot. A nyersanyag és az ingyen szint most viszi előre a legjobban a karaktert.`);
+      if (lvl > 100) add('tip', 'Fortress Pack: már nem vehető', 'Csak a 100. szintig lehetett. Állítsd át a „Csomagok” kártyán.');
+      else if (lvl >= 25) add('now', me.fort?.[0] ? 'Vedd meg a Fortress Packot' : 'Építs erődöt, utána Fortress Pack', `Csak a 100. szintig kapható. ${lvl >= 90 ? 'Ne csússz le róla!' : 'A nyersanyag most viszi előre a legjobban a karaktert.'}`);
     }
     const gear = gearAdvice().find((r) => verdict(r)[1] === 'good');
-    if (gear) add('now', `Tárgycsere: ${SLOT_NAMES[gear.slot].toLowerCase()} (${gear.where.toLowerCase()}${gear.gold ? `, ${gear.gold} arany` : ''}), kb. +${Math.round(gear.gain * 100)}% harci erő.`);
+    if (gear) add('now', `${gear.gold ? 'Vedd meg' : 'Vedd fel'}: ${SLOT_NAMES[gear.slot].toLowerCase()} (+${Math.round(gear.gain * 100)}%)`, `${gear.where}${gear.gold ? `, ${gear.gold.toLocaleString('hu')} arany` : ''}: ${itemText(gear.item)}.`);
     const money = goldPlan(dungeonList);
     const buys = money?.rows.filter((r) => r.points > 0).map((r) => `+${r.points} ${r.name.toLowerCase()}`);
-    if (buys?.length && money.gain >= 0.005) add('now', `Arany: ${buys.join(', ')}. Ez kb. +${share(money.gain)} harci erő${money.item ? ' az ajánlott bolti tárggyal együtt' : ''}.`);
+    if (buys?.length && money.gain >= 0.005) add('now', `Arany: ${buys.join(', ')}`, `Kb. +${share(money.gain)} harci erő${money.item ? ', az ajánlott bolti tárggyal együtt' : ''}.`);
     const fort = lvl >= 25 ? fortressAdvice() : null;
-    if (fort?.busy) add(fort.busy.left ? 'tip' : 'now', `Erőd: ${fort.busy.name} ${fort.busy.left ? `${mins(fort.busy.left)} múlva kész. Ne siettesd gombával.` : 'elkészült, kattints rá.'}`);
-    else if (fort?.next[0]) add(fort.next[0].lack.length ? 'soon' : 'now', `Erőd: ${fort.next[0].name} ${fort.next[0].from + 1}. szint${fort.next[0].lack.length ? `, még hiányzik ${fort.next[0].lack.join(', ')}` : ', van rá nyersanyagod'}.`);
+    if (fort?.busy) add(fort.busy.left ? 'tip' : 'now', fort.busy.left ? `Erőd: ${mins(fort.busy.left)} múlva kész` : 'Erőd: elkészült az épület', `${fort.busy.name}.${fort.busy.left ? ' Gombával ne siettesd.' : ''}`);
+    else if (fort?.next[0]) {
+      const n = fort.next[0];
+      add(n.lack.length ? 'soon' : 'now', `${n.lack.length ? 'Erődre gyűjts' : 'Építsd'}: ${n.name} ${n.from + 1}.`, n.lack.length ? `Még hiányzik ${n.lack.join(', ')}.` : 'Megvan rá a nyersanyagod.');
+    }
     extraTodo(add);
     const order = { now: 0, soon: 1, tip: 2 };
-    return out.sort((a, b) => order[a[0]] - order[b[0]]);
+    return out.sort((a, b) => order[a.kind] - order[b.kind] || b.first - a.first);
   }
 
   // ---------- Útmutató szintenként ----------
@@ -2643,36 +2697,15 @@
   };
 
   function renderPets(put) {
-    if (me.level < PET_LEVEL) {
-      put('pets', para(`Az állatok a ${PET_LEVEL}. szinttől jönnek. Addig nincs velük dolgod.`));
-      return;
-    }
     const plan = petPlan();
-    if (!plan) {
-      put('pets', para('Nyisd meg az állatokat a játékban, hogy lássam, melyik hányas szintű.'));
-      return;
-    }
-    const nodes = [];
-    if (!plan.open.length) nodes.push(para('Mind az öt élőhelyet végigvitted.', 'good'));
-    else {
-      if (plan.next) {
-        const n = plan.next;
-        nodes.push(para(petsWait() ? `Az élőhelyi harcokat tartogasd a ${PET_WAIT}–94. szintig, mert ott jóval több XP-t adnak. Addig gyűjts és etess.` : n.chance < 0.01 ? 'Most egyik élőhelyen sincs érdemi esélyed. Etess a lenti táblázat szerint.'
-          : `${plan.ready ? 'Most ingyen harcolhatsz' : `Ingyen ${mins(wait(me.petAt))} múlva`}: ${n.name}, ${n.done + 1}. ellenfél. Küldd be ezt: ${petName(n, n.best)}, esély ${pct(n.chance)}.`, petsWait() || n.chance < 0.01 ? 'warn' : 'good'));
-      }
-      nodes.push(tableOf(['Élőhely', 'Következő ellenfél', 'Ezt küldd be', 'Esély', '50%-hoz etesd'], plan.rows.map((r) => el('tr', {},
-        el('td', { textContent: `${r.name} (${r.count}/20 állat)` }),
-        el('td', { textContent: r.done >= 20 ? 'kész' : `${r.done + 1}/20 (${PET_BOSS_LEVEL[r.done]}. szint)` }),
-        el('td', { textContent: r.best ? `${r.best.pos + 1}. állat (${r.best.lvl}. szint)` : '–' }),
+    if (!plan) return put('pets', para('Nyisd meg az állatokat a játékban, hogy lássam, melyik hányas szintű.'));
+    put('pets', ...(plan.ready || !plan.open.length ? [] : [para(`Ingyenes harc ${mins(wait(me.petAt))} múlva.`)]),
+      tableOf(['Élőhely', 'Ellenfél', 'Küldd be', 'Esély', '50%-hoz etesd'], plan.rows.map((r) => el('tr', {}, el('td', { textContent: r.name }),
+        el('td', { textContent: r.done >= 20 ? 'kész' : `${r.done + 1}/20` }), el('td', { textContent: r.done < 20 && r.best ? `${r.best.pos + 1}. állat` : '–' }),
         el('td', { className: r.done >= 20 ? 'dim' : tone(r.chance), textContent: r.done >= 20 ? '–' : r.count ? pct(r.chance) : 'nincs állatod' }),
-        el('td', { className: 'dim', textContent: r.done >= 20 ? '–' : r.feed ? feedText(r) : r.chance === null ? '…' : r.chance >= PET_GOAL ? 'nem kell' : 'etetéssel nem megy, új állat kell' })))));
-    }
-    nodes.push(items([
-      `Óránként egy élőhelyi harc ingyenes${petsWait() ? '' : ', ezért kis esélynél is próbáld'}. Gombát ne költs rá.`,
-      `Egy állat naponta ${feedsADay()} gyümölcsöt ehet. ${me.maxPet ? `Nálad most ${me.maxPet} a legmagasabb elérhető szint.` : 'A 100. szint fölé csak akkor mehetsz, ha minden élőhelyet feltártál.'}`,
-      'Az alvilági Gladiátorkiképző az állataid kritikus sebzését is növeli, ezért itt is sokat számít.',
-    ]), para('A sorszám az állat helye az élőhely listájában. Az esély szimulációból jön, a képlet közösségi mérés. A szabályok a hivatalos súgóból valók.', 'dim'));
-    put('pets', ...nodes);
+        el('td', { className: 'dim', title: r.feed ? feedText(r) : '', textContent: r.done >= 20 || r.chance >= PET_GOAL ? '–' : r.feed ? `${r.feed.pos + 1}. állat → ${r.feed.need}. szint` : r.chance === null ? '…' : 'új állat kell' })))),
+      para(`A sorszám az állat helye az élőhely listájában. Óránként egy harc ingyenes, egy állat naponta ${feedsADay()} gyümölcsöt ehet. Az esély szimuláció, közösségi képletekkel.`, 'dim'));
+    return undefined;
   }
 
   // Az owntower válasz szerkezete: 3 fejléc, 3 × 148 kísérőadat, utána az alvilág.
@@ -2786,70 +2819,58 @@
 
   function renderHell(put) {
     const uw = underworld();
-    if (!uw) {
-      put('hell', para(me.level < 125 ? 'Az alvilág később nyílik: végig kell vinned az első kilenc kazamatát (ezután jön a torony), és 10. szintű drágakőbánya kell hozzá.' : 'Nyisd meg az alvilágot a játékban, hogy lássam az egységeidet.'));
-      return;
-    }
-    if (!uw.built) {
-      put('hell', para('Még nincs alvilágod. Az első kilenc kazamata után, 10. szintű drágakőbányával a bányában találhatod meg a Sötétség szívét. Húzd a karakteredre, és megnyílik.'));
-      return;
-    }
-    const left = Math.max(0, LURES - uw.lured);
+    if (!uw?.built) return put('hell', para(uw ? 'Kilenc kazamata után, 10. szintű drágakőbányával találhatod meg a Sötétség szívét a bányában.' : 'Nyisd meg az alvilágot a játékban, hogy lássam az egységeidet.'));
     const plan = lurePlan(uw);
-    const nodes = [para(left ? `Ma még ${left} hőst csalhatsz be. A legtöbb lelket legalább ${uw.lureLevel || '?'}. szintű hősért kapod.` : 'Ma már becsaltad mind az öt hőst. Éjfél után újra lehet.', left ? 'good' : '')];
-    const shown = plan.seen.slice(0, 10);
+    const nodes = [];
+    const shown = plan.seen.filter((t) => t.chance >= 0.5).slice(0, 5);
     if (shown.length) {
-      nodes.push(tableOf(['Csald be', 'Szint', 'Tárgy', 'Esély', 'Lélek', 'Megéri?'], shown.map((t) => el('tr', {}, nameCell(t.p.n), el('td', { textContent: t.p.l }), el('td', { textContent: t.p.i.length }),
-        el('td', { className: tone(t.chance), textContent: pct(t.chance) }), el('td', { textContent: `kb. ${t.souls.toLocaleString('hu')}` }),
-        el('td', { className: t.chance >= LURE_SAFE ? 'good' : 'dim', textContent: t.chance >= LURE_SAFE ? 'igen' : t.chance >= 0.5 ? 'kockázatos' : 'ne' })))));
+      nodes.push(tableOf(['Csald be', 'Szint', 'Esély', 'Lélek'], shown.map((t) => el('tr', {}, nameCell(t.p.n), el('td', { textContent: t.p.l }),
+        el('td', { className: t.chance >= LURE_SAFE ? 'good' : 'mid', textContent: pct(t.chance) }), el('td', { textContent: t.souls.toLocaleString('hu') })))));
     }
-    if (!plan.safe.length) nodes.push(para('Akiket eddig megnéztél, azok közt nincs biztos célpont. Nyiss meg a Dicsőségcsarnokban magas szintű, de alig felszerelt játékosokat.', 'warn'));
+    if (!plan.safe.length) nodes.push(para(`Nincs biztos célpont. ${plan.look.length ? 'Nézd meg ezek profilját:' : `Nyiss meg a Dicsőségcsarnokban ${uw.lureLevel || me.level}. szint körüli, alig felszerelt játékosokat.`}`, 'warn'));
     if (plan.look.length) {
-      nodes.push(para(`Ezeket nézd meg a listából: legfeljebb ${NAKED_ITEMS} tárgy van rajtuk, ezért valószínűleg gyengék. A profiljuk megnyitása után számolok esélyt.`),
-        tableOf(['Név', 'Szint', 'Tárgy', 'Lélek'], plan.look.map((t) => el('tr', {}, nameCell(t.p.n), el('td', { textContent: t.p.l }), el('td', { textContent: t.p.e }), el('td', { textContent: `kb. ${t.souls.toLocaleString('hu')}` })))));
-    } else if (roster?.host !== host) nodes.push(para('Ha fent letöltöd a szerverlistát, abból is ajánlok célpontokat.', 'dim'));
-    nodes.push(para(`Csak ${Math.round(LURE_SAFE * 100)}% fölött csalj: győzelemnél 1-gyel nő a jutalomszinted, vereségnél 5-tel csökken, és lelket sem kapsz.`));
-
+      nodes.push(tableOf(['Nézd meg', 'Szint', 'Tárgy', 'Lélek'], plan.look.slice(0, 5).map((t) => el('tr', {}, nameCell(t.p.n), el('td', { textContent: t.p.l }), el('td', { textContent: t.p.e }), el('td', { textContent: t.souls.toLocaleString('hu') })))));
+    }
     const builds = hellBuilds(uw);
     const keeper = me.hellUnits?.slice(6, 9);
-    const rows = builds.map((b) => [b.name, `${b.from} → ${b.from + 1}`, b.price]);
+    const rows = builds.map((b) => [b.name, `${b.from + 1}. szint`, b.price]);
     if (uw.levels[9] && keeper?.length === 3 && keeper[2] > 0) rows.push(['Őrző erősítése', `${uw.units[2].lvl}. szint`, { gold: Math.floor(keeper[1] / 100), souls: keeper[2] }]);
-    if (uw.building >= 0) nodes.push(para(`Épül: ${HELL[uw.building] ?? 'épület'}${wait(uw.buildEnd) ? `, még ${mins(wait(uw.buildEnd))}` : ', elkészült, kattints rá'}.`, 'good'));
-    nodes.push(para(`Lelkeid: ${uw.souls.toLocaleString('hu')}${uw.limit ? ` / ${uw.limit.toLocaleString('hu')}` : ''}.`));
+    if (uw.building >= 0) nodes.push(para(`Épül: ${HELL[uw.building] ?? 'épület'}${wait(uw.buildEnd) ? `, még ${mins(wait(uw.buildEnd))}` : ', elkészült'}.`, 'good'));
     if (rows.length) {
-      nodes.push(tableOf(['Fejleszd ebben a sorrendben', 'Szint', 'Ár', 'Állapot'], rows.map(([name, lvl, price]) => {
+      nodes.push(tableOf(['Fejleszd sorban', 'Erre', 'Állapot'], rows.map(([name, lvl, price]) => {
         const [text, cls] = priceState(uw, price);
-        return el('tr', {}, el('td', { textContent: name }), el('td', { textContent: lvl }), el('td', { textContent: priceText(price) }), el('td', { className: cls, textContent: text }));
+        return el('tr', { title: priceText(price) }, el('td', { textContent: name }), el('td', { textContent: lvl }), el('td', { className: cls, textContent: text }));
       })));
     }
-    nodes.push(para('Az őrző a legerősebb egységed: ha nincs biztos célpontod, őt erősítsd. Az esély szimulációból jön, a lélek mennyisége közösségi mérés. A csalás szabályai a number13.de útmutatójából (2019), az építési sorrend a Zsiszkordról való.', 'dim'));
+    nodes.push(para(`Csak ${Math.round(LURE_SAFE * 100)}% fölött csalj: győzelemnél 1-gyel nő a jutalomszinted, vereségnél 5-tel csökken. Az esély szimuláció, a lélek közösségi mérés. Források: number13.de (2019), Zsiszkord.`, 'dim'));
     put('hell', ...nodes);
+    return undefined;
   }
 
-  /** Az állatok és az alvilág teendői a „Most ezt csináld” listába. */
+  /** Az állatok és az alvilág teendői. */
   function extraTodo(add) {
     if (me.level >= PET_LEVEL) {
       const plan = petPlan();
-      if (!plan) add('tip', 'Nyisd meg egyszer az állatokat, hogy ki tudjam számolni az élőhelyi harcok esélyét.');
+      if (!plan) add('tip', 'Nyisd meg az állatokat', 'Egyszer elég, utána számolok esélyt az élőhelyi harcokra.');
       else {
         const n = plan.next;
-        if (petsWait()) add('tip', `Az állatok élőhelyi harcait tartogasd a ${PET_WAIT}–94. szintig.`);
-        else if (n && n.chance >= 0.01) add(plan.ready ? 'now' : 'soon', `Állatok kazamatája${plan.ready ? '' : ` ${mins(wait(me.petAt))} múlva ingyen`}: ${n.name}, ${n.done + 1}. ellenfél. Küldd be: ${petName(n, n.best)}, esély ${pct(n.chance)}.`);
+        if (petsWait()) add('tip', `Állatharcot tartogasd a ${PET_WAIT}. szintig`, 'Ott jóval több XP-t adnak az élőhelyi harcok.');
+        else if (n && n.chance >= 0.01) add(plan.ready ? 'now' : 'soon', plan.ready ? `Állatharc: ${n.name}, ${n.best.pos + 1}. állat (${pct(n.chance)})` : `Állatharc ${mins(wait(me.petAt))} múlva`, `${n.name}, ${n.done + 1}. ellenfél. Küldd be: ${petName(n, n.best)}.`);
         const feed = plan.open.filter((r) => r.feed && r.fruits > 0 && r.feed.fed < feedsADay()).sort((a, b) => (a.feed.need - a.feed.lvl) - (b.feed.need - b.feed.lvl))[0];
-        if (feed) add('now', `Etetés: ${feed.name}, ${feedText(feed)}. Ezzel 50%-os lesz a következő ellenfél.`);
-        if (plan.pvp.length && plan.pvpReady && sameDay(me.petsSeen)) add('now', `Állatharc játékosok ellen: ma még ${plan.pvp.length} elemmel nem harcoltál (${plan.pvp.map((r) => r.name.toLowerCase()).join(', ')}). Győzelemért gyümölcs jár, vereségnél nem vesztesz semmit.`);
+        if (feed) add('now', `Etesd: ${feed.name}, ${feed.feed.pos + 1}. állat`, `${feedText(feed)}. Ezzel 50%-os lesz a következő ellenfél.`);
+        if (plan.pvp.length && plan.pvpReady && sameDay(me.petsSeen)) add('now', `Állatharc játékosokkal: még ${plan.pvp.length}`, `Hátravan: ${plan.pvp.map((r) => r.name.toLowerCase()).join(', ')}. Győzelemért gyümölcs jár.`);
       }
     }
     const uw = underworld();
     if (uw?.built && uw.lured < LURES) {
       const left = LURES - uw.lured;
       const { safe, look } = lurePlan(uw);
-      if (safe.length) add('now', `Alvilág: ma még ${left} csalás. Csald be: ${safe.slice(0, left).map((t) => `${t.p.n} (${t.p.l}. szint, ${pct(t.chance)})`).join(', ')}.`);
-      else add('now', `Alvilág: ma még ${left} csalás, de nincs biztos célpontod. ${look.length ? `Nézd meg a Dicsőségcsarnokban: ${look.slice(0, 3).map((t) => t.p.n).join(', ')}.` : `Keress ${uw.lureLevel || me.level}. szint körüli, alig felszerelt játékost.`}`);
-    } else if (!uw && me.level >= 200) add('tip', 'Nyisd meg egyszer az alvilágot, hogy megmondjam, kit érdemes becsalni.');
+      if (safe.length) add('now', `Csald be: ${safe[0].p.n} (${pct(safe[0].chance)})`, `Ma még ${left} csalás.${safe.length > 1 ? ` Utána: ${safe.slice(1, left).map((t) => `${t.p.n} (${pct(t.chance)})`).join(', ')}.` : ''}`);
+      else add('now', `Alvilág: keress célpontot (${left} csalás)`, look.length ? `Nézd meg a Dicsőségcsarnokban: ${look.slice(0, 3).map((t) => t.p.n).join(', ')}.` : `${uw.lureLevel || me.level}. szint körüli, alig felszerelt játékos kell.`);
+    } else if (!uw && me.level >= 200) add('tip', 'Nyisd meg az alvilágot', 'Egyszer elég, utána megmondom, kit érdemes becsalni.');
     if (uw?.built && uw.building < 0) {
       const b = hellBuilds(uw)[0];
-      if (b?.price && priceState(uw, b.price)[1] === 'good') add('now', `Alvilág: fejleszd ezt: ${b.name} ${b.from + 1}. szint, megvan rá a lelked és az aranyad.`);
+      if (b?.price && priceState(uw, b.price)[1] === 'good') add('now', `Alvilág: ${b.name} ${b.from + 1}.`, 'Megvan rá a lelked és az aranyad.');
     }
   }
 
@@ -2961,32 +2982,34 @@
     return rows;
   }
 
+  // Eseményenként a teendő pár szóban
+  const EVENT_SHORT = {
+    [EV.XP]: 'kalandvágyat költs', [EV.GOLD]: 'aranyra játssz', [EV.TOILET]: '2 tárgy a mosdóba', [EV.PETS]: 'etess 9-ig', [EV.FORT]: 'képezz katonákat', [EV.SOULS]: 'ürítsd a lélekkitépőt',
+    [EV.WITCH]: 'tárgyat a boszorkánynak', [EV.SAND]: 'most vegyél homokórát', [EV.FORGE]: 'bontsd a tárgyakat', [EV.SHOP]: 'most frissíts boltot', [EV.EPICQUEST]: '100 kalandvágy', [EV.LUCK]: 'kockázz és pörgess',
+    [EV.BEER]: 'idd meg az ingyen sört', [EV.PIECEWORK]: 'ugord át a várakozást', [EV.LUCKY]: 'pörgess', [EV.MUSH]: 'gombát most vegyél', [EV.BLACKGEM]: 'bányássz folyamatosan', [EV.RUMBLE]: 'arénázz aranyért',
+  };
   function eventTodo(add, spend) {
     for (const bit of activeEvents()) {
       const [name, from, , tip] = EVENT_INFO[bit];
-      if (me.level >= from && bit !== EV.SALE && bit !== EV.VALENTINE) add('now', `${name}: ${tip(spend)}`);
+      if (me.level >= from && EVENT_SHORT[bit]) add('now', `${name}: ${EVENT_SHORT[bit]}`, tip(spend));
     }
   }
 
   function renderEvents(put, dungeonList, plan) {
     const nodes = [];
     const active = activeEvents();
-    if (me.events === undefined) nodes.push(para('Még nem láttam, van-e esemény. Töltsd újra a játékot, és lépj be.'));
-    else if (!active.length) nodes.push(para('Most nincs esemény. Általában hétvégén futnak, és vasárnap éjfélkor érnek véget. Előre nem látom, melyik jön.'));
-    else {
-      nodes.push(para(`Most fut${me.eventsEnd ? `, még ${mins(wait(me.eventsEnd))}` : ''}:`, 'good'), tableOf(['Esemény', 'Mit ad', 'Neked most'], active.map((bit) => {
-        const [name, from, what, tip] = EVENT_INFO[bit];
-        return el('tr', { className: 'text' }, el('td', { textContent: name }), el('td', { textContent: what }),
-          el('td', { className: me.level >= from ? 'good' : 'dim', textContent: me.level >= from ? tip(spending(dungeonList, plan)) : `Neked még nem számít, csak a ${from}. szinttől.` }));
+    if (active.length) {
+      nodes.push(tableOf(['Most fut', 'Neked most'], active.map((bit) => {
+        const [name, from, what] = EVENT_INFO[bit];
+        return el('tr', { title: what }, el('td', { textContent: name }), el('td', { className: me.level >= from ? 'good' : 'dim', textContent: me.level >= from ? EVENT_SHORT[bit] ?? '–' : `csak a ${from}. szinttől` }));
       })));
-    }
+    } else nodes.push(para('Most nincs esemény. Általában hétvégén futnak.'));
     if (me.raw.save) {
       const cls = { most: 'good', várj: 'mid', mindegy: 'dim' };
       const rows = timing(dungeonList, plan);
-      if (rows.length) nodes.push(el('b', { textContent: 'Mit üss most, és mit tartogass?' }), tableOf(['Mi', 'Mikor', 'Miért'], rows.map(([what, when, why]) => el('tr', { className: 'text' },
-        el('td', { textContent: what }), el('td', { className: cls[when], textContent: when }), el('td', { textContent: why })))));
+      if (rows.length) nodes.push(tableOf(['Mit', 'Mikor'], rows.map(([what, when, why]) => el('tr', { title: why }, el('td', { textContent: what }), el('td', { className: cls[when], textContent: when })))));
     }
-    nodes.push(para('Az események hatása a hivatalos súgóból van, az XP-képletek közösségi mérések. A kazamatastop és az állatok halasztása Zsombey útmutatóiból való, a többi „várj” az én következtetésem.', 'dim'));
+    nodes.push(para('Vidd az egeret egy sorra, és kiírja az indokot. Források: hivatalos súgó, Zsombey útmutatói; a többi „várj” saját következtetés.', 'dim'));
     put('event', ...nodes);
   }
   // ---------- Expedíció ----------
@@ -3175,36 +3198,35 @@
     return { hero, chests: s.chests };
   }
 
-  /** A mostani tisztás választásai, legjobb elöl. */
-  function expChoices(x, runs = 1500) {
+  /** A mostani tisztás egyik választása. */
+  function expChoice(x, i, runs = 1500) {
+    const [id, shown] = x.roads[i];
     const left = Math.max(1, 11 - x.floor);
     const gold = expMode() === 'gold';
-    return x.roads.map(([id, shown], i) => {
-      let hero = 0;
-      let stars = 0;
-      let three = 0;
-      let chests = 0;
-      const next = expStep(x.sim, id, shown, x.target);
-      for (let k = 0; k < runs; k++) {
-        const end = expPlay(next, x.target, left - 1, gold);
-        hero += end.hero;
-        stars += expStars(end.hero);
-        three += end.hero >= 40 ? 1 : 0;
-        chests += Math.min(2, end.chests);
-      }
-      return { id, pos: i + 1, shown, hero: hero / runs, three: three / runs, chests: chests / runs, value: stars / runs + hero / runs / 1000 + (gold ? chests / runs : 0) };
-    }).sort((a, b) => b.value - a.value);
+    let hero = 0;
+    let stars = 0;
+    let three = 0;
+    let chests = 0;
+    const next = expStep(x.sim, id, shown, x.target);
+    for (let k = 0; k < runs; k++) {
+      const end = expPlay(next, x.target, left - 1, gold);
+      hero += end.hero;
+      stars += expStars(end.hero);
+      three += end.hero >= 40 ? 1 : 0;
+      chests += Math.min(2, end.chests);
+    }
+    return { id, pos: i + 1, shown, hero: hero / runs, three: three / runs, chests: chests / runs, value: stars / runs + hero / runs / 1000 + (gold ? chests / runs : 0) };
   }
   const expRunning = () => me.exp?.roads?.length > 0 && (me.exp.stage === 1 || me.exp.stage === 4) && me.exp.floor <= 10;
-  function expAdvice() {
+  /** A választások, legjobb elöl; null, amíg nincs mind kész. Egyenként számoljuk, hogy a játék ne akadjon meg. */
+  function freshAdvice() {
     if (!expRunning()) return null;
     const x = JSON.parse(JSON.stringify(me.exp));
-    return later('exp', JSON.stringify([x.sim, x.roads, x.floor, x.target, expMode()]), () => ({ of: JSON.stringify(x.roads), rows: expChoices(x) }));
+    const of = JSON.stringify(x.roads); // az előző tisztás tanácsát ne mutassuk
+    const sig = JSON.stringify([x.sim, x.roads, x.floor, x.target, expMode()]);
+    const parts = x.roads.map((_, i) => later(`exp${i}`, sig, () => ({ of, row: expChoice(x, i) })));
+    return parts.every((p) => p?.of === of) ? parts.map((p) => p.row).sort((a, b) => b.value - a.value) : null;
   }
-  const freshAdvice = () => {
-    const a = expAdvice();
-    return a && a.of === JSON.stringify(me.exp.roads) ? a.rows : null; // előző tisztás tanácsát ne mutassuk
-  };
 
   /** A felkínált expedíciók sorrendben: besorolás, azonosnál a rövidebb. */
   function rankOffers() {
@@ -3216,29 +3238,20 @@
   function renderExpedition(put) {
     const nodes = [];
     const gold = expMode() === 'gold';
-    if (expRunning()) {
-      const rows = freshAdvice();
-      nodes.push(el('b', { textContent: `Most: ${Math.min(10, me.exp.floor)}. tisztás, ${me.exp.hero} hősiesség. Feladat: ${targetName(me.exp.target)}` }));
-      if (!rows) nodes.push(para('Számolom a választásokat…'));
-      else {
-        nodes.push(para(`Válaszd ezt: ${rows[0].pos}. lehetőség, ${thingName(rows[0].id)}.`, 'good'),
-          tableOf(['Választás', 'Várható végső hősiesség', '3 csillag esélye', ...(gold ? ['Láda'] : [])], rows.map((r, i) => el('tr', {}, el('td', { className: i ? '' : 'good', textContent: `${r.pos}. ${thingName(r.id)}` }),
-            el('td', { textContent: Math.round(r.hero) }), el('td', { textContent: pct(r.three) }), ...(gold ? [el('td', { textContent: r.chests.toFixed(1).replace('.', ',') })] : [])))),
-          para('Az értékek a hivatalos súgóból valók. Azt nem tudom, mi jön a következő tisztásokon, ezért az esély csak becslés, a sorrend a lényeg.', 'dim'));
-      }
-    }
+    const rows = freshAdvice();
     const offers = rankOffers();
-    if (offers.length && !expRunning()) {
-      nodes.push(para(`Ezt indítsd: ${offers[0].pos}. ${targetName(offers[0].target)} (${offers[0].thirst} kalandvágy).`, 'good'),
-        tableOf(['Felkínált expedíció', 'Besorolás', 'Kalandvágy'], offers.map((o, i) => el('tr', {}, el('td', { className: i ? '' : 'good', textContent: `${o.pos}. ${targetName(o.target)}${o.special === 1 ? ' + állattojás' : o.special === 2 ? ' + napi feladat' : ''}` }),
-          el('td', { textContent: o.tier }), el('td', { textContent: o.thirst })))));
-    }
-    if (!nodes.length) nodes.push(para('Nyisd meg a fogadót: itt mutatom, melyik expedíciót indítsd, és tisztásonként melyiket válaszd.'));
+    if (rows) {
+      nodes.push(para(`${Math.min(10, me.exp.floor)}. tisztás, ${me.exp.hero} hősiesség. Feladat: ${targetName(me.exp.target)}.`),
+        tableOf(['Választás', 'Végső hősiesség', '3 csillag', ...(gold ? ['Láda'] : [])], rows.map((r, i) => el('tr', {}, el('td', { className: i ? '' : 'good', textContent: `${r.pos}. ${thingName(r.id)}` }),
+          el('td', { textContent: Math.round(r.hero) }), el('td', { textContent: pct(r.three) }), ...(gold ? [el('td', { textContent: r.chests.toFixed(1).replace('.', ',') })] : [])))));
+    } else if (offers.length && !expRunning()) {
+      nodes.push(tableOf(['Expedíció', 'Besorolás', 'Kalandvágy'], offers.map((o, i) => el('tr', {}, el('td', { className: i ? '' : 'good', textContent: `${o.pos}. ${targetName(o.target)}${o.special === 1 ? ' + állattojás' : o.special === 2 ? ' + napi feladat' : ''}` }),
+        el('td', { textContent: o.tier }), el('td', { textContent: o.thirst })))));
+    } else nodes.push(para(expRunning() ? 'Számolom a választásokat…' : 'Nyisd meg a fogadót a játékban.'));
     const tier = EXP_TIER[gold ? 'gold' : 'xp'];
-    nodes.push(el('details', { }, el('summary', { textContent: gold ? 'Ranglista aranyra' : 'Ranglista XP-re' }),
-      items([...'SABCD'].map((t) => `${t}: ${Object.keys(tier).filter((n) => tier[n] === t).map((n) => EXP_CHAINS[n].name).join(', ')}`)),
-      para('Forrás: Zsiszkord, SF Coaching (2026). Azonos besorolásnál a rövidebb expedíció jobb, mert egy balszerencsés kör kevesebbe kerül. A jutalom egy kalandvágyra vetítve ugyanannyi.', 'dim')));
-    nodes.push(para(gold ? 'Aranyra játszol: előbb két kulcs és két láda, utána hősiesség.' : 'XP-re játszol: kulcsot és ládát csak 40 hősiesség után vegyél fel.'));
+    nodes.push(tips([gold ? 'Aranyra játszol: előbb két kulcs és két láda, utána hősiesség.' : 'XP-re játszol: kulcsot és ládát csak 40 hősiesség után vegyél fel.',
+      ...[...'SABCD'].map((t) => `${t}: ${Object.keys(tier).filter((n) => tier[n] === t).map((n) => EXP_CHAINS[n].name).join(', ')}`)]),
+    para('A következő tisztások nem láthatók előre, ezért az értékek becslések; a sorrend a lényeg. Besorolás: Zsiszkord, SF Coaching (2026).', 'dim'));
     put('exped', ...nodes);
   }
 
@@ -3419,65 +3432,54 @@
     if (me.level < TEAM_LEVEL) return;
     const fights = teamFights();
     if (!fights.length) {
-      if (!me.shadow || !me.tower) add('tip', 'Nyisd meg egyszer a tornyot és az árnyékvilágot, hogy lássam a társaidat és az állásodat.');
+      if (!me.shadow || !me.tower) add('tip', 'Nyisd meg a tornyot és az árnyékvilágot', 'Egyszer elég, onnan látom a társaidat és az állásodat.');
       return;
     }
-    if (!team()) add('tip', 'Nyisd meg egyszer a társaid karakterlapját, hogy ki tudjam számolni az esélyeidet az árnyékvilágban.');
+    if (!team()) add('tip', 'Nyisd meg a társaid karakterlapját', 'Az árnyékvilági esélyekhez kell.');
     const best = fights[0];
     const ready = wait(me.dungeonAt) === 0;
     const lightValue = light?.boss ? (light.chance ?? 0) * (xpNext(light.boss[2]) / 5) : 0;
     if (!dungeonStop() && best.chance >= 0.05 && best.value > lightValue) {
-      add(ready ? 'now' : 'soon', `Több XP-t ér a sima kazamatánál: ${best.name} ${best.floor}. szint, ${best.boss[0]} (${pct(best.chance)}).${ready ? '' : ` Ingyen ${mins(wait(me.dungeonAt))} múlva.`}`);
+      add(ready ? 'now' : 'soon', ready ? `${best.name} (${pct(best.chance)})` : `${best.name} ${mins(wait(me.dungeonAt))} múlva`, `${best.floor}. szint, ${best.boss[0]}. Több XP-t ér a sima kazamatánál.`);
     }
     const tower = fights.find((f) => f.kind === 'tower' && f.chance >= 0.5);
-    if (tower) add('tip', `Torony ${tower.floor}. szint: ${pct(tower.chance)}. XP-t nem ad, de szintenként +1% aranyat és epikust igen.`);
+    if (tower) add('tip', `Torony: ${tower.floor}. szint (${pct(tower.chance)})`, 'XP-t nem ad, de szintenként +1% aranyat és epikust igen.');
     const gift = mateGear().find((r) => r.where === 'Hátizsák');
-    if (gift) add('now', `Add oda ${MATE_TO[gift.i]} a hátizsákodból: ${SLOT_NAMES[gift.slot].toLowerCase()}, kb. +${Math.round(gift.gain * 100)}% harci erő neki.`);
+    if (gift) add('now', `Add ${MATE_TO[gift.i]}: ${SLOT_NAMES[gift.slot].toLowerCase()} (+${Math.round(gift.gain * 100)}%)`, `A hátizsákodban van: ${itemText(gift.item)}.`);
   }
 
   function renderTeam(put) {
-    if (me.level < TEAM_LEVEL && !me.shadow?.some((v) => v >= 0)) {
-      put('team', para(`A torony a ${TEAM_LEVEL}. szint körül, az első kilenc kazamata után nyílik, az árnyékvilág utána. Addig itt nincs teendőd.`, 'dim'));
-      return;
-    }
     const fights = teamFights();
     const squad = team();
     const nodes = [];
-    if (!squad) nodes.push(para('Még nem láttam a társaidat. Nyisd meg a tornyot, és ott mindhárom társ karakterlapját.', 'warn'));
-    if (!me.shadow) nodes.push(para('Még nem láttam az árnyékvilágot. Nyisd meg a kazamatákat, és válts át rá.', 'warn'));
-    if (dungeonStop()) nodes.push(para(`Kazamatastop: a ${STOP.to}. szintig ezeket is tedd félre, ha hosszú távra tervezel. A toronyra ez nem vonatkozik, mert az nem ad XP-t.`, 'warn'));
+    if (!squad) nodes.push(para('Nyisd meg a tornyot, és ott mindhárom társ karakterlapját.', 'warn'));
+    if (!me.shadow) nodes.push(para('Nyisd meg a kazamatákat, és válts át az árnyékvilágra.', 'warn'));
+    if (dungeonStop()) nodes.push(para(`Kazamatastop a ${STOP.to}. szintig: ezeket is tartogasd, a tornyot nem kell.`, 'warn'));
     const full = xpNext(me.level);
-    if (fights.length) {
-      const best = fights[0];
-      if (!dungeonStop() && best.chance >= 0.01 && best.xp) nodes.push(para(`Ezt próbáld először: ${best.name}, ${best.boss[0]} (${pct(best.chance)}).`, 'good'));
-      nodes.push(tableOf(['Hol', 'Következő ellenfél', 'Szint', 'Esély', 'XP'], fights.slice(0, 15).map((f) => el('tr', {}, el('td', { textContent: `${f.name} ${f.floor}/${f.of}` }),
-        el('td', { textContent: `${f.boss[0]} (${CLASSES[f.boss[1]].name.toLowerCase()})` }), el('td', { textContent: f.boss[2] }),
-        el('td', { className: tone(f.chance), textContent: pct(f.chance) }), el('td', { textContent: f.xp ? (f.xp > full ? `kb. ${(f.xp / full).toFixed(1).replace('.', ',')}× a mostani szinted` : `${share(f.xp / full)} szint`) : 'arany, epikus' })))));
-    } else if (me.shadow) nodes.push(para('Most nincs nyitott harcod a toronyban, az árnyékvilágban vagy a Forgószélben.'));
+    const real = fights.filter((f) => f.chance === null || f.chance >= 0.01).slice(0, 6);
+    if (real.length) {
+      nodes.push(tableOf(['Hol', 'Ellenfél', 'Esély', 'XP'], real.map((f) => el('tr', {}, el('td', { textContent: `${f.name.replace('Árnyék: ', '')} ${f.floor}/${f.of}` }),
+        el('td', { textContent: f.boss[0], title: `${f.boss[2]}. szint, ${CLASSES[f.boss[1]].name.toLowerCase()}` }),
+        el('td', { className: tone(f.chance), textContent: pct(f.chance) }), el('td', { textContent: f.xp ? (f.xp > full ? `${(f.xp / full).toFixed(1).replace('.', ',')} szint` : `${share(f.xp / full)} szint`) : 'arany, epikus' })))));
+    } else if (me.shadow) nodes.push(para('Most nincs olyan harc, amit megnyerhetsz.'));
+    if (fights.length > real.length) nodes.push(para(`${fights.length - real.length} harcra még nincs esélyed, azokat nem mutatom.`, 'dim'));
     if (squad) {
-      nodes.push(el('b', { textContent: 'A társaid' }), tableOf(['Társ', 'Szint', 'Életerő', 'Páncél', 'Leggyengébb darab'], MATES.map((name, i) => {
-        const worn = itemsOf(mateEquip(i));
-        const worst = SLOT_NAMES.map((slot, k) => ({ slot, q: itemType(worn[k]) ? worn[k][17] : 0 })).filter((_, k) => k !== 9).sort((a, b) => a.q - b.q)[0];
-        return el('tr', {}, el('td', { textContent: name }), el('td', { textContent: squad[i].lvl }), el('td', { textContent: squad[i].hp.toLocaleString('hu') }), el('td', { textContent: squad[i].armor.toLocaleString('hu') }),
-          el('td', { className: worst.q ? '' : 'bad', textContent: worst.q ? `${worst.slot} (minőség ${worst.q}${me.maxQ ? ` / ${me.maxQ}` : ''})` : `${worst.slot}: üres!` }));
-      })));
-      const tip = mateAdvice(fights);
-      if (tip) {
-        const [top] = tip.rows;
-        const word = top.name === 'Te' ? 'Magadat erősítsd először' : `Először ${top.name} felszerelését javítsd`;
-        nodes.push(para(top.chance > tip.target.chance + 0.03 ? `${word}: 15% erősödéssel ${tip.target.boss[0]} ellen kb. ${pct(tip.target.chance)} → ${pct(top.chance)}.` : 'Most egyetlen társ erősítése sem hozna sokat. Előbb szint és tulajdonságok.', 'good'));
-      }
-      const gear = mateGear().slice(0, 6);
+      // Csak a biztosan üres helyet jelezzük: ha egy tárgy ott van, de a minősége ismeretlen, az nem üres.
+      const empty = MATES.map((name, i) => [name, SLOT_NAMES.filter((_, k) => k !== 9 && !itemType(itemsOf(mateEquip(i))[k]))]).filter(([, slots]) => slots.length);
+      if (empty.length) nodes.push(para(`Üres helyek: ${empty.map(([name, slots]) => `${name} (${slots.length > 3 ? `${slots.length} hely` : slots.join(', ').toLowerCase()})`).join(', ')}.`, 'bad'));
+      const [top] = mateAdvice(fights)?.rows ?? [];
+      if (top) nodes.push(para(`Kit erősíts: ${top.name === 'Te' ? 'magadat' : top.name}.`, 'good'));
+      const gear = mateGear().slice(0, 4);
       if (gear.length) {
-        nodes.push(el('b', { textContent: 'Ezt add a társaidnak' }), tableOf(['Kinek', 'Mit', 'Honnan', 'Javulás'], gear.map((r) => el('tr', { className: 'text' }, el('td', { textContent: r.name }),
-          el('td', { textContent: `${SLOT_NAMES[r.slot]}: ${itemText(r.item)}` }), el('td', { textContent: r.gold ? `${r.where}, ${r.gold.toLocaleString('hu')} arany` : r.where }), el('td', { className: 'good', textContent: `+${Math.round(r.gain * 100)}%` })))));
+        nodes.push(tableOf(['Kinek add', 'Mit', 'Honnan', 'Javulás'], gear.map((r) => el('tr', { title: itemText(r.item) }, el('td', { textContent: r.name }),
+          el('td', { textContent: SLOT_NAMES[r.slot] }), el('td', { textContent: r.gold ? `${r.where}, ${r.gold.toLocaleString('hu')} arany` : r.where }), el('td', { className: 'good', textContent: `+${Math.round(r.gain * 100)}%` })))));
       }
     }
-    nodes.push(para('Az esélyek szimulált harcokból jönnek, pár százalékot tévedhetnek. Az adatok és a harcszabályok forrása: SFTools és sf-api. Zsombey tippje: az árnyékvilág epikusait add a társaidra, és csak utána menj a toronyba.', 'dim'));
+    nodes.push(para('Szimulált harcokból számolva, pár százalékot tévedhet. Források: SFTools, sf-api, Zsiszkord.', 'dim'));
     put('team', ...nodes);
   }
   // ---------- Felület ----------
-  // A Segéd ablak elemeit a saját dokumentumában kell létrehozni: az átemelt legördülőt a Firefox nem nyitja ki.
+  // A Részletek ablak elemeit a saját dokumentumában kell létrehozni: az átemelt legördülőt a Firefox nem nyitja ki.
   let uiDoc = document;
   function inDoc(doc, fn) {
     const before = uiDoc;
@@ -3495,29 +3497,39 @@
   };
   const CSS = `
     :host { all: initial; }
-    .box { position: fixed; z-index: 2147483647; width: 390px; font: 13px/1.4 system-ui, sans-serif;
-      color: #f3ead7; background: #21180fee; border: 1px solid #a57c3b; border-radius: 8px; overflow: hidden; }
-    .box.closed { width: auto; }
-    header { display: flex; gap: 8px; align-items: center; padding: 6px 10px; background: #3b2a17;
-      cursor: move; user-select: none; touch-action: none; }
-    header b { flex: 1; }
-    button, select { font: inherit; color: inherit; background: #553d20; border: 1px solid #a57c3b;
-      border-radius: 4px; padding: 1px 6px; cursor: pointer; }
-    .closed .body { display: none; }
-    .info { padding: 6px 10px; }
-    .warn { color: #ffc65c; }
-    .last { padding: 6px 10px; background: #2f3f22; }
-    .filters { display: flex; gap: 6px; padding: 6px 10px; }
-    .filters select { flex: 1; min-width: 0; }
-    .list { max-height: 45vh; overflow: auto; }
-    table { width: 100%; border-collapse: collapse; }
-    th { position: sticky; top: 0; background: #3b2a17; text-align: right; font-weight: 600; }
-    th, td { padding: 3px 8px; } td { text-align: right; border-top: 1px solid #4a3820; }
+    /* Az ablak átlátszó, és ahol nincs rajta kattintható sor, ott átengedi a kattintást a játéknak. */
+    .box { position: fixed; z-index: 2147483647; width: 300px; font: 14px/1.35 system-ui, sans-serif; color: #fff; border-radius: 10px;
+      background: rgb(12 8 4 / .28); text-shadow: 0 1px 2px #000, 0 0 5px #000; pointer-events: none; transition: background .15s;
+      contain: layout style; will-change: transform; } /* külön réteg: a játék minden képkockájánál ne kelljen újrarajzolni */
+    .box:hover { background: rgb(20 14 8 / .92); }
+    .box header, .box li, .box summary, .box button, .box select, .box .album[open], .box .last { pointer-events: auto; }
+    .box.closed { width: auto; background: none; }
+    header { display: flex; gap: 6px; align-items: center; padding: 6px 10px 2px; cursor: move; user-select: none; touch-action: none; }
+    header b { flex: 1; font-weight: 600; opacity: .75; }
+    header button { opacity: 0; transition: opacity .15s; } .box:hover header button, header button:focus-visible, .closed header button.toggle { opacity: 1; }
+    .closed header b, .closed header .open, .closed .body { display: none; }
+    button, select { font: inherit; font-size: 12px; color: inherit; background: #553d20; border: 1px solid #a57c3b; border-radius: 4px; padding: 1px 7px; cursor: pointer; text-shadow: none; }
+    .body { padding: 0 10px 8px; }
+    .auto { padding: 3px 0 5px; color: #ffc65c; } .auto div { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
+    .auto small { display: block; font-size: 12px; } .auto .start { width: 100%; padding: 4px 8px; font-size: 13px; font-weight: 600; color: #fff; background: #3f6b2a; border-color: #8fe06a; }
+    .tasks { list-style: none; margin: 0; padding: 0; }
+    .tasks li { padding: 2px 0 2px 14px; position: relative; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .tasks li.open { white-space: normal; }
+    .tasks li::before { content: ''; position: absolute; left: 0; top: .6em; width: 7px; height: 7px; border-radius: 50%; background: #8fe06a; box-shadow: 0 0 3px #000; }
+    .tasks .soon::before { background: #ffc65c; } .tasks .tip::before { background: #9a8a70; } .tasks .soon, .tasks .tip { opacity: .8; } .tasks .more::before { display: none; }
+    .tasks .more { opacity: .65; font-size: 12px; } .why { display: block; font-size: 12px; opacity: .85; }
+    .last, .hint { margin-top: 4px; }
+    .album { margin-top: 4px; } .album summary { cursor: pointer; opacity: .85; list-style: none; } .album summary::before { content: '▸ '; } .album[open] summary::before { content: '▾ '; }
+    .filters { display: flex; gap: 6px; padding: 6px 0; } .filters select { flex: 1; min-width: 0; }
+    .list { max-height: 40vh; overflow: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th { text-align: right; font-weight: 600; opacity: .7; } th, td { padding: 2px 4px; } td { text-align: right; }
     th:first-child, td:first-child { text-align: left; }
-    td.name { cursor: copy; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .new { color: #8fe06a; font-weight: 700; } .good { color: #8fe06a; } .mid { color: #ffc65c; } .bad { color: #ff8d7a; }
+    td.name { cursor: copy; max-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .new { color: #8fe06a; font-weight: 700; } .good { color: #8fe06a; } .mid, .warn { color: #ffc65c; } .bad { color: #ff8d7a; } .dim { opacity: .7; }
+    [hidden] { display: none !important; }
   `;
-  let box, title, list, info, last, toggle;
+  let box, title, toggle, autoLine, tasks, last, hint, album, albumTop, list;
 
   function select(options, value, onChange) {
     const s = el('select');
@@ -3535,26 +3547,60 @@
     store('ui', ui);
   });
 
+  /** Csak akkor cseréli ki egy elem tartalmát, ha változott: így nem vész el a kattintás, a kijelölés és a lenyitott rész. */
+  function swap(node, ...children) {
+    const html = children.map((c) => c.outerHTML ?? c).join('');
+    if (node.sfHtml === html) return;
+    node.sfHtml = html;
+    node.replaceChildren(...children);
+  }
+
+  // ---------- Teendőlista: rövid sorok, az indok kattintásra ----------
+  let openTask = '';
+  let allTasks = false;
+  function taskRows(rows) {
+    return rows.map((t) => {
+      const row = el('li', { className: `${t.kind}${openTask === t.short ? ' open' : ''}`, title: t.short }, t.short, ...(openTask === t.short ? [el('span', { className: 'why', textContent: t.text })] : []));
+      row.addEventListener('click', () => {
+        openTask = openTask === t.short ? '' : t.short;
+        render();
+      });
+      return row;
+    });
+  }
+
   function build() {
     const hostEl = el('div', { id: 'sf-album' });
     const root = hostEl.attachShadow({ mode: 'open' });
     title = el('b');
-    toggle = el('button');
-    const open = el('button', { textContent: 'Segéd ablak', title: 'Külön ablak a második monitorra' });
+    const open = el('button', { className: 'open', textContent: 'Részletek', title: 'Minden számítás külön ablakban' });
     open.addEventListener('click', openHelper);
+    toggle = el('button', { className: 'toggle' });
     const header = el('header', {}, title, open, toggle);
-    info = el('div', { className: 'info' });
+    autoLine = el('div', { className: 'auto' });
+    tasks = el('ul', { className: 'tasks' });
     last = el('div', { className: 'last' });
+    hint = el('div', { className: 'hint warn' });
+    albumTop = el('summary');
     list = el('div', { className: 'list' });
-    const rosterButton = el('button', { textContent: 'Szerverlista letöltése', title: 'A legjobb célpontok a Segéd ablakban jelennek meg' });
+    const rosterButton = el('button', { textContent: 'Szerverlista letöltése', title: 'A legjobb célpontok a Részletek ablakban jelennek meg' });
     rosterButton.addEventListener('click', () => {
+      ui.cards = { ...ui.cards, roster: true };
       if (!helper || helper.win.closed) openHelper();
       if (me) downloadRoster();
     });
-    const filters = el('div', { className: 'filters' },
-      uiSelect('chance', [[0, 'Bármilyen esély'], [50, 'Legalább 50%'], [75, 'Legalább 75%'], [90, 'Legalább 90%']]),
-      uiSelect('level', [[0, 'Bármilyen szint'], [1, 'Max. az én szintem'], [3, 'Max. +2 szint'], [6, 'Max. +5 szint']]));
-    box = el('div', { className: 'box' }, header, el('div', { className: 'body' }, info, el('div', { className: 'filters' }, rosterButton), last, filters, list));
+    album = el('details', { className: 'album', open: Boolean(ui.album) }, albumTop,
+      el('div', { className: 'filters' },
+        uiSelect('chance', [[0, 'Bármilyen esély'], [50, 'Legalább 50%'], [75, 'Legalább 75%'], [90, 'Legalább 90%']]),
+        uiSelect('level', [[0, 'Bármilyen szint'], [1, 'Max. az én szintem'], [3, 'Max. +2 szint'], [6, 'Max. +5 szint']])),
+      list, rosterButton);
+    album.addEventListener('toggle', () => {
+      if (ui.album === album.open) return;
+      ui.album = album.open;
+      store('ui', ui);
+      render();
+    });
+    box = el('div', { className: 'box' }, header, el('div', { className: 'body' }, autoLine, tasks, last, hint, album));
     root.append(el('style', { textContent: CSS }), box);
 
     toggle.addEventListener('click', () => {
@@ -3564,7 +3610,7 @@
     });
     let drag = null;
     header.addEventListener('pointerdown', (e) => {
-      if (e.target === toggle || e.target === open) return;
+      if (e.target.closest('button')) return;
       drag = { dx: e.clientX - ui.x, dy: e.clientY - ui.y };
       header.setPointerCapture(e.pointerId);
     });
@@ -3623,17 +3669,15 @@
     return { id, p, miss: missingOf(p), chance: chanceOf(`p${host}/${id}`, p.f, p.t) };
   });
 
-  function targetRows(all, limit) {
-    return all.length ? rowsOf(all
-      .filter(({ p, chance }) => (!ui.chance || (chance ?? -1) * 100 >= ui.chance) && (!ui.level || p.l <= me.level + ui.level - 1))
-      .slice(0, limit)) : [];
-  }
+  const targetFits = ({ p, chance }) => (!ui.chance || (chance ?? -1) * 100 >= ui.chance) && (!ui.level || p.l <= me.level + ui.level - 1);
+  const targetRows = (all, limit) => rowsOf(all.filter(targetFits).slice(0, limit));
   const nameCell = (text) => {
     const cell = el('td', { className: 'name', textContent: text, title: 'Kattints a név másolásához' });
     cell.addEventListener('click', () => copyName(cell, text));
     return cell;
   };
-  function rowsOf(entries) {
+  /** Játékosok táblázatsorai; short: csak név, új tárgy, esély, szint. */
+  function rowsOf(entries, short = false) {
     return entries.map(({ p, miss, chance }) => {
         const name = el('td', {
           className: 'name', textContent: (p.x ? '✗ ' : '') + p.n,
@@ -3644,59 +3688,91 @@
           el('td', { className: 'new', textContent: miss.length, title: miss.map((pos) => typeByPos.get(pos)).join(', ') }),
           el('td', { className: tone(chance), textContent: chanceText(p, chance), title: whyNoChance(p) }),
           el('td', { textContent: p.l }),
-          el('td', { textContent: p.r || '–' }),
-          el('td', { textContent: age(p.t) }));
+          ...(short ? [] : [el('td', { textContent: p.r || '–' }), el('td', { textContent: age(p.t) })]));
       });
   }
 
   const HEADS = ['Név', 'Új', 'Esély', 'Szint', 'Hely', 'Kora'];
+  const HUD_TASKS = 5; // ennyi teendő látszik egyszerre a játékon
+  const HUD_LAST = 120000; // eddig látszik a legutóbb megnézett játékos
+
+  /** Amiből a kis ablak és a Részletek is dolgozik; hiba esetén a teendők üresek, a többi rész megy tovább. */
+  function overview() {
+    if (!me) return null;
+    const all = targets();
+    const plan = planOf();
+    const dungeonList = dungeons();
+    let rows = [];
+    try {
+      if (me.raw.save) rows = todo(all, dungeonList, plan);
+    } catch (e) {
+      console.warn('[SF Album] a teendőket nem sikerült összeállítani', e);
+    }
+    return { all, plan, dungeonList, tasks: rows };
+  }
 
   function render() {
     if (!box) return;
+    const o = overview();
+    renderHud(o);
+    renderHelper(o);
+  }
+
+  function renderHud(o) {
     place();
     box.classList.toggle('closed', !ui.open);
-    toggle.textContent = ui.open ? '–' : '+';
-    title.textContent = me?.book ? `Album: ${owned.size} tárgy` : `SF Album ${VERSION}`;
-    const seen = players[lastSeen];
-    last.hidden = !seen;
+    toggle.textContent = ui.open ? '–' : 'SF';
+    toggle.title = ui.open ? 'Elrejtés' : 'Megnyitás';
+    title.textContent = me ? `${me.name} · ${me.level}` : 'SF segéd';
+    title.title = `SF Album ${VERSION}`;
+    // Az album a 10. szinttől él; onnan a gomb mindig látszik, alatta pedig az, hogy mi hiányzik vagy miért állt le.
+    autoLine.hidden = !me || (me.level < 10 && !me.book);
+    if (auto.on || auto.pending) swap(autoLine, el('div', {}, el('span', { textContent: autoStatus() }), autoStopButton()), ...(auto.note ? [el('small', { textContent: auto.note })] : []));
+    else swap(autoLine, autoStartButton(), ...(auto.note ? [el('small', { textContent: auto.note })] : []));
+    const seen = me && players[lastSeen];
+    last.hidden = !seen || Date.now() - seen.t > HUD_LAST;
+    album.hidden = !me?.book;
+    const problem = !me ? 'Lépj be a játékba.' : !myFighter ? 'Töltsd újra a játékot, és lépj be.' : '';
+    hint.hidden = !problem;
+    hint.textContent = problem;
     if (!me) {
-      info.textContent = 'Várok a bejelentkezésre…';
-      list.replaceChildren();
-      renderHelper([]);
+      swap(tasks);
       return;
     }
 
-    const all = targets();
-    info.replaceChildren(`${me.name} (${me.level}. szint) · ${Object.keys(players).length} megnézett játékos`);
-    if (!me.book) {
-      info.append(el('div', {
-        className: 'warn',
-        textContent: 'Nyisd meg egyszer az albumodat a játékban! Addig minden tárgyat hiányzónak számolok.',
-      }));
+    const urgent = o.tasks.filter((t) => t.kind === 'now');
+    const soon = o.tasks.filter((t) => t.kind === 'soon');
+    const every = [...urgent, ...soon, ...o.tasks.filter((t) => t.kind === 'tip')];
+    const shown = allTasks ? every : [...urgent, ...soon].slice(0, HUD_TASKS);
+    const rows = taskRows(shown);
+    const rest = every.length - shown.length;
+    if (rest > 0 || allTasks) {
+      const more = el('li', { className: 'more', textContent: rest > 0 ? `még ${rest}` : 'kevesebb' });
+      more.addEventListener('click', () => {
+        allTasks = !allTasks;
+        render();
+      });
+      rows.push(more);
     }
-    const noChance = !myFighter || Object.values(players).some((p) => !p.f);
-    if (noChance) {
-      info.append(el('div', {
-        className: 'warn',
-        textContent: myFighter ? 'Ahol „?” áll, azt a játékost a régi verzióval nézted meg: nyisd meg újra a profilját.' : whyNoChance(),
-      }));
-    }
-    const foes = arenaFoes();
-    if (foes.length) info.append(tableOf(['Aréna most', 'Új', 'Esély', 'Szint', 'Hely', 'Kora'], rowsOf(foes)));
-    if (seen) {
+    swap(tasks, ...rows);
+
+    if (!last.hidden) {
       const miss = missingOf(seen);
       const chance = chanceOf(`p${host}/${lastSeen}`, seen.f, seen.t);
-      last.replaceChildren('Utoljára: ', el('b', { textContent: seen.n }), ' – ',
-        el('span', { className: tone(chance), textContent: `${chanceText(seen, chance)} esély` }), ', ',
-        el('span', { className: miss.length ? 'new' : '', textContent: `${miss.length} új tárgy` }),
-        miss.length ? ` (${miss.map((pos) => typeByPos.get(pos)).join(', ')})` : '');
+      last.title = miss.map((pos) => typeByPos.get(pos)).join(', ');
+      swap(last, el('b', { textContent: seen.n }), ': ', el('span', { className: tone(chance), textContent: chanceText(seen, chance) }), ', ',
+        el('span', { className: miss.length ? 'new' : 'dim', textContent: miss.length ? `${miss.length} új tárgy` : 'nincs új tárgy' }));
     }
-    const rows = targetRows(all, 50);
-    list.replaceChildren(rows.length ? tableOf(HEADS, rows) : el('div', {
-      className: 'info',
-      textContent: Object.keys(players).length ? 'Nincs a szűrőnek megfelelő játékos.' : 'Nézz meg játékosokat a Dicsőségcsarnokban vagy az arénában.',
-    }));
-    renderHelper(all);
+
+    const best = o.all.find((t) => t.chance >= 0.5);
+    albumTop.textContent = `Album: ${owned.size}${best ? ` · ${best.p.n} (${best.miss.length} új)` : ''}`;
+    if (ui.album) {
+      const foes = arenaFoes();
+      const rowsShown = rowsOf(o.all.filter(targetFits).slice(0, 50), true);
+      swap(list, ...(foes.length ? [tableOf(['Aréna most', 'Új', 'Esély', 'Szint'], rowsOf(foes, true))] : []),
+        rowsShown.length ? tableOf(HEADS.slice(0, 4), rowsShown)
+          : el('div', { className: 'dim', textContent: Object.keys(players).length ? 'Nincs a szűrőnek megfelelő játékos.' : 'Nézz meg játékosokat a Dicsőségcsarnokban.' }));
+    }
   }
 
   let pending = false;
@@ -3891,7 +3967,7 @@
       const p = seen && seen.t >= roster.time ? seen : { ...roster.players.get(id), t: roster.time, listed: true };
       const miss = missingOf(p);
       const chance = p.f ? chanceOf(`p${host}/${id}`, p.f, p.t) : null;
-      if (!miss.length || p.l > cap || seen?.x || (chance !== null && chance < MIN_CHANCE)) continue;
+      if (!miss.length || p.l > cap || stillBeatsMe(seen) || stillBeatsMe(p) || (chance !== null && chance < MIN_CHANCE)) continue;
       out.push({ id, p, miss, chance });
     }
     return out;
@@ -3936,45 +4012,512 @@
       nodes.push(para(`${roster.players.size.toLocaleString('hu')} játékos, a lista kora: ${age(roster.time)}.${hours > 48 ? ' Ez már régi, tölts le frisset.' : ''}`, hours > 48 ? 'warn' : 'dim'));
       if (!me.book) nodes.push(para('Nyisd meg egyszer az albumodat a játékban, mert addig minden tárgyat hiányzónak számolok.', 'warn'));
       const rows = rosterTargets();
-      nodes.push(rows.length ? tableOf(HEADS, rowsOf(rows)) : para('Ezen a szinten nincs olyan játékos a listában, akinél új tárgyat találnál.'),
-        para('Kattints a névre, keress rá a Dicsőségcsarnokban, és nyisd meg a profilját: ekkor számolom ki az esélyt. Akinél 30% alatti az esélyed, vagy már kikaptál tőle, az eltűnik innen.', 'dim'));
+      nodes.push(rows.length ? tableOf(HEADS, rowsOf(rows)) : para('Ezen a szinten nincs a listában olyan játékos, akinél új tárgyat találnál.'));
+      if (rows.length) nodes.push(para('Kattints a névre, keresd meg a Dicsőségcsarnokban, és nyisd meg a profilját: ekkor számolok esélyt.', 'dim'));
     } else if (!rosterBusy && !rosterMsg[0]) {
-      nodes.push(para('Egy nyilvános, naponta frissülő listából kikeresem, kin van a legtöbb neked hiányzó tárgy. Nem kell hozzá lapoznod.'));
+      nodes.push(para('Egy nyilvános, naponta frissülő listából kikeresem, kin van a legtöbb hiányzó tárgyad.'));
     }
     c.results.replaceChildren(...nodes);
   }
 
-  // ---------- Külön ablak a második monitorra ----------
+  // ---------- Automata albumtámadás (teszt) ----------
+  // Magától keres célpontot: a letöltött szerverlistából, vagy ha az nincs (új szerver), a Dicsőségcsarnokból a szinted környékén.
+  // A játék saját kérésének formáját követi: ranglista (PlayerGetHallOfFame), profil (PlayerLookAt), támadás (PlayerArenaFight).
+  // A működés mintája: github.com/the-marenga/sf-scrapbook-helper, a kérések leírása: github.com/the-marenga/sf-api (mindkettő MIT).
+  // Gombát nem költhet: a szerver várakozás közben is elfogadja a támadást, és gombát von le érte, ezért itt kell kivárni.
+  const AUTO_GAP = 10 * 60000 + 15000; // két támadás között mindig legalább ennyi, akármit küld a szerver
+  const AUTO_LOOKS = 10; // támadásonként legfeljebb ennyi profilt nyit meg
+  const AUTO_ENOUGH = 7; // ennyi várható új tárgynál nem keres tovább
+  const HOF_PAGE = 51; // ennyi játékos van a Dicsőségcsarnok egy lekért oldalán
+  const AUTO_PAUSE = 1500; // szünet két kérés között
+  const AUTO_FRESH = 3600000; // ennél régebben látott ellenfelet támadás előtt újra megnéz
+  const AUTO_IDLE = 3 * 60000; // ha egy körben nem volt támadás, ennyit vár a következőig
+  const AUTO_LIMIT = 2 * 60000; // ha a szerver szerint túl sok a kérés, ennyit vár
+  const AUTO_BUSY = ['too many request', 'cannot do this right now2'];
+  const AUTO_LOSSES = 3; // ennyi egymás utáni vereségnél leáll
+  const auto = { on: false, pending: false, busy: false, who: '', checked: '', resume: null, note: '', looks: 0, nextAt: 0, fights: 0, wins: 0, items: 0, losses: 0, log: [], plan: null, skip: new Set(), hof: null };
+  const pause = (ms) => new Promise((r) => { setTimeout(r, ms); });
+
+  function autoLog(text, className = '') {
+    auto.log.unshift({ at: new Date().toLocaleTimeString('hu'), text, className });
+    auto.log.length = Math.min(auto.log.length, 30);
+    auto.note = className === 'good' ? '' : text;
+    console.info('[SF Album] automata:', text);
+    scheduleRender();
+  }
+  // Karakterenként megjegyezzük, hogy be van-e kapcsolva és hol tart, így újratöltés után magától folytatja.
+  const autoKey = () => `${host}:auto:${me.name}`;
+  const autoSave = (on) => store(autoKey(), on ? { on, nextAt: auto.nextAt, fights: auto.fights, wins: auto.wins, items: auto.items, losses: auto.losses } : { on });
+  function autoStop(reason, className = 'warn') {
+    if (!auto.on) return;
+    auto.on = false;
+    if (me && meKey() === auto.who) autoSave(false); // karakterváltásnál bekapcsolva marad, és visszatéréskor folytatja
+    autoLog(`Leállt: ${reason}`, className);
+  }
+
+  /** Mi hiányzik még az induláshoz? Üres, ha minden megvan. */
+  function autoBlocker() {
+    if (!myFighter) return whyNoChance();
+    if (!me.book) return 'Nyisd meg az albumodat a játékban, hogy lássam, mi hiányzik.';
+    if (arenaSeen !== meKey()) return 'Nyisd meg az arénát a játékban, hogy lássam, mikor ingyenes a támadás.';
+    if (!gameRequest || new URL(gameRequest.url).host !== host) return oddRequest ? `A játék ismeretlen formában küldi a kéréseit (${oddRequest}). Írd meg nekem.` : 'Kattints egyet a játékban, például a karakterlapodra.';
+    return '';
+  }
+  /** Ennyi ezredmásodperc múlva ingyenes a következő támadás. */
+  const autoWait = () => Math.max(0, auto.nextAt - Date.now(), wait(me.arenaAt) ? wait(me.arenaAt) * 1000 + 3000 : 0);
+
+  /** A feltételeknek megfelelő, már megnézett célpontok; elöl a legtöbb várható új tárgy. */
+  function autoChoices(have = owned, skip = auto.skip) {
+    return targets().filter((t) => t.chance !== null && t.chance * 100 >= ui.autoChance && !skip.has(t.id) && !stillBeatsMe(t.p) && t.p.n !== me.name)
+      .map((t) => {
+        const miss = t.p.i.filter((pos) => !have.has(pos));
+        return { ...t, miss, value: t.chance * miss.length };
+      }).filter((t) => t.miss.length >= ui.autoNew).sort((a, b) => b.value - a.value || a.p.l - b.p.l);
+  }
+  /** Szerverlistás játékosok, akiken több új tárgy van, mint amennyit a legjobb ismert célponttól várunk. */
+  const autoUnseen = () => (roster?.host === host ? rosterTargets() : [])
+    .filter((t) => t.p.listed && !auto.skip.has(t.p.n) && t.miss.length >= ui.autoNew && t.miss.length > (autoChoices()[0]?.value ?? 0));
+
+  // ---------- Célpontkeresés a Dicsőségcsarnokban ----------
+  /** A ranglista sorai: helyezés, név, klán, szint, becsület… */
+  const parseRanks = (value) => (value ?? '').split(';').map((row) => row.split(','))
+    .filter((f) => num(f[0]) > 0 && f[1] && num(f[3]) > 0).map((f) => ({ r: num(f[0]), n: f[1], l: num(f[3]) }));
+  const levelBand = () => Math.max(2, Math.round(me.level * 0.05));
+  const newHof = () => ({ pool: new Map(), seen: new Set(), low: -1, high: Infinity, home: null, aim: me.level });
+
+  /** A következő lekérendő oldal: felezéssel megkeresi a szinted környékét, aztán onnan halad kifelé. */
+  function hofPage() {
+    const { seen, low, high, home } = auto.hof;
+    if (!seen.size) return Math.max(0, Math.round((num((me.raw.save ?? '').split('/')[7]) - 26) / HOF_PAGE));
+    if (home === null) {
+      const page = high === Infinity ? low * 2 + 1 : Math.floor((low + high) / 2);
+      if (page > low && page < high && !seen.has(page)) return page;
+      auto.hof.home = Math.max(0, high === Infinity ? low : high);
+    }
+    for (let step = 0; step < 40; step++) {
+      for (const page of [auto.hof.home + step, auto.hof.home - step]) if (page >= 0 && page <= (auto.hof.last ?? Infinity) && !seen.has(page)) return page;
+    }
+    return null;
+  }
+  /** Lekér egy oldalt a ranglistából. Hamis, ha nincs több, vagy várni kell. */
+  async function hofLoad() {
+    const { hof } = auto;
+    const page = hofPage();
+    if (page === null) return false;
+    const data = await sendGame('PlayerGetHallOfFame', `${26 + HOF_PAGE * page}//25/25`);
+    await pause(AUTO_PAUSE);
+    if (autoLimited(data)) return false;
+    if ('error' in data) throw new Error(`a ranglistára ezt válaszolta a játék: ${data.error}`);
+    if (num(data.maxrank)) hof.last = Math.floor((num(data.maxrank) - 1) / HOF_PAGE);
+    const rows = parseRanks(data.ranklistplayer);
+    hof.seen.add(page);
+    if (!rows.length && data.ranklistplayer === undefined) throw new Error('a játék nem küldött ranglistát');
+    for (const p of rows) hof.pool.set(p.n, p);
+    if (hof.home === null) {
+      const middle = rows.map((p) => p.l).sort((a, b) => a - b)[Math.floor(rows.length / 2)] ?? 0;
+      if (middle > me.level + levelBand()) hof.low = Math.max(hof.low, page);
+      else if (middle < me.level - levelBand()) hof.high = Math.min(hof.high, page);
+      else hof.home = page;
+    }
+    return true;
+  }
+  /** A következő megnézendő játékos a ranglistából: akinek a szintje a legközelebb van ahhoz, akit még jó eséllyel megversz. */
+  async function hofNext() {
+    const known = new Set(Object.values(players).map((p) => p.n));
+    for (let pages = 0; pages < 16 && auto.on; pages++) {
+      const [best] = [...auto.hof.pool.values()].filter((p) => p.n !== me.name && !known.has(p.n) && !auto.skip.has(p.n) && p.l <= me.level + levelBand() && p.l >= me.level * 0.6)
+        .sort((a, b) => Math.abs(a.l - auto.hof.aim) - Math.abs(b.l - auto.hof.aim) || a.r - b.r);
+      // Csak a szintednek megfelelő környéken elégszünk meg a legközelebbivel.
+      if (best && (auto.hof.home !== null || Math.abs(best.l - auto.hof.aim) <= levelBand())) return { p: best };
+      if (!(await hofLoad())) return best ? { p: best } : null;
+    }
+    return null;
+  }
+
+  /** Próba: milyen sorrendben támadna, ha minden harcot megnyerne. Nem küld semmit. */
+  function autoPlan() {
+    const have = new Set(owned);
+    const used = new Set(auto.skip);
+    const rows = [];
+    while (rows.length < ui.autoMax) {
+      const [t] = autoChoices(have, used);
+      if (!t) break;
+      rows.push(t);
+      used.add(t.id);
+      for (const pos of t.miss) have.add(pos);
+    }
+    return { rows, unseen: autoUnseen().slice(0, 3) };
+  }
+
+  /** Egy kérés a játékszervernek, a játék legutóbbi kérésének mintájára. */
+  async function sendGame(req, params) {
+    if (!gameRequest || meKey() !== auto.who) throw new Error('közben másik karakterre léptél');
+    const url = new URL(gameRequest.url);
+    url.searchParams.set('req', req);
+    url.searchParams.set('params', btoa(String.fromCharCode(...new TextEncoder().encode(params))).replace(/\+/g, '-').replace(/\//g, '_'));
+    const response = await gameFetch(url.href, { headers: gameRequest.headers, credentials: gameRequest.credentials });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const text = await response.text();
+    safeHandle(url.href, text);
+    return parseResponse(text);
+  }
+
+  /** A szerver kéréskorlátját tiszteletben tartjuk: ilyenkor nem próbálkozunk tovább, hanem várunk. */
+  function autoLimited(data) {
+    if (!AUTO_BUSY.includes(data.error?.trim().toLowerCase())) return false;
+    auto.nextAt = Math.max(auto.nextAt, Date.now() + AUTO_LIMIT);
+    autoLog('A szerver szerint most túl sok a kérés, várok két percet.', 'dim');
+    return true;
+  }
+
+  /** Újra megnézi a profilt, és megvárja, amíg az új esély elkészül. Hamis, ha nem sikerült. */
+  async function autoLook(t) {
+    const from = Date.now();
+    const data = await sendGame('PlayerLookAt', t.p.n);
+    await pause(AUTO_PAUSE);
+    if (autoLimited(data)) return false;
+    auto.looks++;
+    auto.skip.add(t.p.n); // ebben a menetben nem nézzük meg újra
+    if ('error' in data || !Object.values(players).some((p) => p.n === t.p.n && p.t >= from)) {
+      if (t.id) auto.skip.add(t.id);
+      autoLog(`${t.p.n} profilját nem tudtam megnézni${data.error ? ` (${data.error})` : ''}, kihagyom.`, 'dim');
+      return false;
+    }
+    targets();
+    while (working) await pause(50);
+    return true;
+  }
+
+  async function autoRound() {
+    let failed = 0;
+    auto.looks = 0;
+    while (auto.looks < AUTO_LOOKS && (autoChoices()[0]?.value ?? 0) < AUTO_ENOUGH) {
+      const listed = autoUnseen();
+      const next = listed.find((t) => t.p.l <= auto.hof.aim) ?? listed[0] ?? (await hofNext());
+      if (!auto.on || autoWait()) return;
+      if (!next) break;
+      const seen = await autoLook(next);
+      if (!auto.on || autoWait()) return;
+      failed = seen ? 0 : failed + 1;
+      if (failed === 3) return autoStop('három profilt sem sikerült megnézni egymás után. Töltsd újra a játékot.', 'bad');
+      // Tanulunk a találatból: erős volt, lejjebb keresünk; könnyű volt, feljebb.
+      const found = seen && targets().find((t) => t.p.n === next.p.n);
+      if (found && found.chance !== null) auto.hof.aim = Math.max(me.level * 0.7, Math.min(me.level + levelBand(), auto.hof.aim + (found.chance * 100 < ui.autoChance ? -1 : found.chance > 0.95 ? 1 : 0) * Math.max(1, levelBand() / 2)));
+      scheduleRender();
+    }
+    for (let i = 0; i < 3; i++) {
+      const [t] = autoChoices();
+      if (!t) break;
+      if (Date.now() - t.p.t <= AUTO_FRESH) return autoAttack(t);
+      await autoLook(t); // régi adat: frissítés után újraválasztunk
+      if (!auto.on || autoWait()) return;
+    }
+    auto.nextAt = Date.now() + AUTO_IDLE;
+    if (!auto.looks) autoStop('nem találtam több célpontot. Vedd lejjebb a legkisebb esélyt a Részletekben.');
+    else autoLog(`${auto.looks} játékost megnéztem, de egyik sem felelt meg. Keresek tovább.`, 'dim');
+  }
+
+  async function autoAttack(t) {
+    if (autoWait()) return; // közben kézzel támadtál
+    const [mush, before] = [me.mush, owned.size];
+    auto.nextAt = Date.now() + AUTO_GAP; // a küldés előtt, hogy hiba vagy újratöltés után se próbálkozzon rögtön újra
+    autoSave(true);
+    const data = await sendGame('PlayerArenaFight', `${t.p.n}/0`);
+    if (autoLimited(data)) return;
+    if ('error' in data || !data.fightresult) {
+      autoStop(`${t.p.n} megtámadására a játék ezt válaszolta: ${data.error || 'nem jött harceredmény'}.`, 'bad');
+      return;
+    }
+    const won = num(data.fightresult.split('/')[0]) !== 0;
+    const gained = owned.size - before;
+    auto.fights++;
+    auto.wins += won ? 1 : 0;
+    auto.items += gained;
+    auto.losses = won ? 0 : auto.losses + 1;
+    autoLog(`${won ? 'Győzelem' : 'Vereség'}: ${t.p.n} (${t.p.l}. szint, ${pct(t.chance)})${won ? `, +${gained} új tárgy` : ''}.`, won ? 'good' : 'bad');
+    autoSave(true);
+    if (me.mush < mush) autoStop(`${mush - me.mush} gombával kevesebb lett a támadás után. Ennek nem lett volna szabad megtörténnie.`, 'bad');
+    else if (auto.losses >= AUTO_LOSSES) autoStop(`${AUTO_LOSSES} vereség egymás után. A számolt esély valószínűleg nem pontos.`, 'bad');
+    else if (auto.fights >= ui.autoMax) autoStop(`megvolt a beállított ${ui.autoMax} támadás.`, 'good');
+  }
+
+  async function autoStep() {
+    if (auto.pending && me && auto.checked && auto.checked !== meKey()) auto.pending = false; // indulás közben váltottál karaktert
+    if (auto.pending && me) {
+      const note = autoBlocker();
+      if (!note) await autoStart(auto.resume);
+      else if (note !== auto.note) {
+        auto.note = note;
+        scheduleRender();
+      }
+      return;
+    }
+    if (auto.busy) return;
+    if (auto.on && (!me || meKey() !== auto.who)) autoStop('másik karakterre léptél.');
+    if (!auto.on && me && auto.checked !== meKey()) {
+      auto.checked = meKey();
+      auto.nextAt = 0; // a várakozás karakterenként külön számít
+      auto.note = '';
+      const saved = load(autoKey(), null);
+      if (saved?.on) await autoStart(saved);
+      return;
+    }
+    if (!auto.on) return;
+    if (autoWait()) return;
+    auto.busy = true;
+    try {
+      await autoRound();
+    } catch (e) {
+      autoStop(`hiba történt (${e?.message ?? e}).`, 'bad');
+    } finally {
+      auto.busy = false;
+      scheduleRender();
+    }
+  }
+  setInterval(autoStep, 5000);
+
+  /** Bekapcsolás, vagy mentett állapotból folytatás. Ha valami még hiányzik, a kis ablak kiírja, mi az, és amint megvan, magától indul. */
+  async function autoStart(resume = null) {
+    if (auto.on) return;
+    auto.note = autoBlocker();
+    auto.pending = Boolean(auto.note);
+    auto.resume = resume;
+    auto.checked = meKey();
+    if (auto.pending) {
+      if (!resume) store(autoKey(), { on: true });
+      console.info('[SF Album] automata vár:', auto.note);
+      render();
+      return;
+    }
+    const { fights = 0, wins = 0, items: got = 0, losses = 0, nextAt = 0 } = resume ?? {};
+    Object.assign(auto, { on: true, busy: true, who: meKey(), nextAt: Math.max(auto.nextAt, nextAt), fights, wins, items: got, losses, looks: 0, plan: null, hof: newHof() });
+    auto.skip.clear();
+    autoSave(true);
+    autoLog(resume?.fights ? `Folytatom, eddig ${fights} támadás.` : 'Elindítva.', 'good');
+    if (roster?.host !== host) {
+      restoreRoster(); // ha van eltett lista, csak az újabbat töltjük le
+      await downloadRoster(); // ha ehhez a szerverhez nincs lista, a Dicsőségcsarnokból keresünk
+    }
+    auto.busy = false;
+    autoStep();
+  }
+
+  const autoStatus = () => auto.pending ? 'Album: indulásra vár' : `Album ${auto.fights}/${ui.autoMax}${auto.items ? `, +${auto.items} tárgy` : ''}: ${autoWait() ? mins(autoWait() / 1000) : auto.busy ? `keresek${auto.looks ? ` (${auto.looks})` : ''}` : 'indul'}`;
+  function autoStopButton() {
+    const button = el('button', { textContent: 'Leállítás' });
+    button.addEventListener('click', () => {
+      auto.pending = false;
+      autoStop('te állítottad le.', 'good');
+      if (me) autoSave(false);
+      auto.note = '';
+      render();
+    });
+    return button;
+  }
+
+  function autoStartButton() {
+    const button = el('button', { className: 'start', textContent: 'Album gyűjtése magától' });
+    button.addEventListener('click', () => autoStart());
+    return button;
+  }
+
+  function buildAutoControls() {
+    const test = el('button', { textContent: 'Próba: kit támadna?' });
+    test.addEventListener('click', () => {
+      auto.plan = autoPlan();
+      render();
+    });
+    const start = el('button', { textContent: 'Éles indítás' });
+    start.addEventListener('click', () => autoStart());
+    const stop = autoStopButton();
+    return {
+      test, start, stop, results: el('div'),
+      bar: el('div', { className: 'bar' }, test, start, stop,
+        uiSelect('autoChance', [[60, 'Legalább 60% esély'], [70, 'Legalább 70% esély'], [80, 'Legalább 80% esély'], [90, 'Legalább 90% esély']]),
+        uiSelect('autoNew', [[1, 'Legalább 1 új tárgy'], [2, 'Legalább 2 új tárgy'], [3, 'Legalább 3 új tárgy'], [5, 'Legalább 5 új tárgy']]),
+        uiSelect('autoMax', [[1, '1 támadás'], [3, '3 támadás'], [5, '5 támadás'], [10, '10 támadás'], [20, '20 támadás'], [50, '50 támadás']])),
+    };
+  }
+
+  function renderAuto(content) {
+    if (!helper.auto) {
+      helper.auto = buildAutoControls();
+      content.replaceChildren(helper.auto.bar, helper.auto.results);
+    }
+    const c = helper.auto;
+    const blocker = autoBlocker();
+    c.test.disabled = auto.on || !me.book || !myFighter;
+    c.start.disabled = auto.on || auto.pending;
+    c.stop.disabled = !auto.on && !auto.pending;
+    const nodes = [];
+    if (auto.on) nodes.push(para(`${autoStatus()}. Győzelem: ${auto.wins}/${auto.fights}.`, 'good'));
+    else if (blocker) nodes.push(para(blocker, 'warn'));
+    if (auto.plan) {
+      const { rows, unseen } = auto.plan;
+      if (rows.length) {
+        nodes.push(para(`Próba, semmi nem ment ki. Ebben a sorrendben támadna (+${rows.reduce((sum, t) => sum + t.miss.length, 0)} tárgy):`),
+          tableOf(['Név', 'Új', 'Esély', 'Szint'], rows.map((t) => el('tr', {}, nameCell(t.p.n), el('td', { className: 'new', textContent: t.miss.length }),
+            el('td', { className: tone(t.chance), textContent: pct(t.chance) }), el('td', { textContent: t.p.l })))));
+      } else nodes.push(para('Próba: a már megnézett játékosok közt nincs jó célpont. Élesben magától keres.', 'warn'));
+      if (unseen.length) nodes.push(para(`Élesben előbb megnézné: ${unseen.map((t) => `${t.p.n} (${t.miss.length} új)`).join(', ')}.`, 'dim'));
+    }
+    if (auto.log.length) nodes.push(el('ul', {}, ...auto.log.map((l) => el('li', { className: l.className, textContent: `${l.at} ${l.text}` }))));
+    nodes.push(para('A játék szabályzata tiltja, kitiltás járhat érte. Gombát nem költ.', 'warn'));
+    c.results.replaceChildren(...nodes);
+  }
+
+  // ---------- A lényeg egy sorban ----------
+  // A Részletek ablak kártyái csukva csak ezt mutatják: [szöveg, szín]. A null azt jelenti: a te szinteden nem számít, a kártya el sem készül.
+  const tips = (texts) => el('details', { className: 'tips' }, el('summary', { textContent: 'Tudnivalók' }), items(texts));
+  const ASK = (what) => [`Nyisd meg: ${what}`, 'dim'];
+  const gainText = (v) => `+${Math.round(v * 100)}%`;
+
+  const GIST = {
+    exped() {
+      const rows = freshAdvice();
+      if (rows) return [`Válaszd: ${rows[0].pos}. ${thingName(rows[0].id)}`, 'good'];
+      if (expRunning()) return ['Számolok…', 'dim'];
+      const [offer] = rankOffers();
+      return offer ? [`Indítsd: ${offer.pos}. ${targetName(offer.target)}`, 'good'] : ASK('fogadó');
+    },
+    event() {
+      const names = activeEvents().map((bit) => EVENT_INFO[bit][0]);
+      return names.length ? [names.join(', '), 'good'] : ['Nincs esemény', 'dim'];
+    },
+    spend(o) {
+      if (!me.raw.save || me.mush === undefined) return ASK('karakterlap');
+      const list = spendToday(spending(o.dungeonList, o.plan)).map(([name]) => name);
+      return list.length ? [`Ma: ${list.join(', ')}`, 'good'] : ['Ma ne költs gombát', 'dim'];
+    },
+    stat(o) {
+      const g = goldPlan(o.dungeonList);
+      if (!g) return ASK('karakterlap');
+      const buys = g.rows.filter((r) => r.points > 0).map((r) => `+${r.points} ${r.name.toLowerCase()}`);
+      if (g.item) buys.unshift(SLOT_NAMES[g.item.slot].toLowerCase());
+      return buys.length ? [`Vegyél: ${buys.join(', ')}`, 'good'] : ['Most nincs elég aranyad', 'dim'];
+    },
+    gear() {
+      if (!me.shopW && !me.shopM && !me.bag) return ASK('boltok');
+      const best = gearAdvice().find((r) => verdict(r)[1] === 'good');
+      return best ? [`${best.gold ? 'Vedd meg' : 'Vedd fel'}: ${SLOT_NAMES[best.slot].toLowerCase()} (${gainText(best.gain)})`, 'good'] : ['Nincs jobb tárgy', 'dim'];
+    },
+    upgrade() {
+      if (!me.raw.equip) return ASK('karakterlap');
+      if (!me.maxQ) return ASK('fegyverbolt');
+      const [top] = upgradePlan();
+      return top?.empty ? [`Üres hely: ${top.name.toLowerCase()}`, 'bad'] : top?.gain >= 0.05 ? [`${top.name} (${gainText(top.gain)} lehetséges)`, 'mid'] : ['Nincs lemaradásod', 'dim'];
+    },
+    fort() {
+      if (me.level < 25) return null;
+      const f = fortressAdvice();
+      if (!f) return ASK('erőd');
+      if (f.busy) return f.busy.left ? [`Épül, még ${mins(f.busy.left)}`, 'dim'] : ['Elkészült, gyűjtsd be', 'good'];
+      const [n] = f.next;
+      return n ? [`${n.name} ${n.from + 1}. szint${n.lack.length ? ` (kell még ${n.lack[0]})` : ''}`, n.lack.length ? 'mid' : 'good'] : ['Minden kész', 'dim'];
+    },
+    target(o) {
+      const best = o.all.find((t) => t.chance >= 0.5);
+      return best ? [`${best.p.n}: ${best.miss.length} új (${pct(best.chance)})`, 'good'] : ['Nézz meg pár játékost', 'dim'];
+    },
+    roster() {
+      restoreRoster();
+      if (rosterMsg[0]) return rosterMsg;
+      if (roster?.host !== host) return ['Nincs letöltve', 'dim'];
+      const [best] = rosterTargets();
+      return best ? [`Nézd meg: ${best.p.n} (${best.miss.length} új)`, 'good'] : ['Nincs új célpont', 'dim'];
+    },
+    auto: () => (auto.on || auto.pending ? [autoStatus(), 'good'] : ['Kikapcsolva', 'dim']),
+    dungeon(o) {
+      if (!o.dungeonList.length) return ASK('kazamaták');
+      if (dungeonStop()) return [`Tartogasd a ${STOP.to}. szintig`, 'mid'];
+      const [d] = o.dungeonList;
+      return [`${d.name} (${pct(d.chance)})`, tone(d.chance)];
+    },
+    team() {
+      if (me.level < TEAM_LEVEL && !me.shadow?.some((v) => v >= 0)) return null;
+      const fights = teamFights();
+      const best = dungeonStop() ? fights.find((f) => f.kind === 'tower' && f.chance >= 0.01) : fights.find((f) => f.chance >= 0.01);
+      if (best) return [`${best.name} (${pct(best.chance)})`, tone(best.chance)];
+      return !me.shadow ? ASK('árnyékvilág') : dungeonStop() ? [`Tartogasd a ${STOP.to}. szintig`, 'mid'] : ['Most nincs esélyes harc', 'dim'];
+    },
+    pets() {
+      if (me.level < PET_LEVEL) return null;
+      const plan = petPlan();
+      if (!plan) return ASK('állatok');
+      if (!plan.open.length) return ['Minden élőhely kész', 'good'];
+      if (petsWait()) return [`Tartogasd a ${PET_WAIT}. szintig`, 'mid'];
+      const n = plan.next;
+      return n ? [`${n.name}: ${n.best.pos + 1}. állat (${pct(n.chance)})`, tone(n.chance)] : ['Számolok…', 'dim'];
+    },
+    hell() {
+      const uw = underworld();
+      if (!uw?.built) return me.level < 125 ? null : uw ? ['Még nincs alvilágod', 'dim'] : ASK('alvilág');
+      if (uw.lured >= LURES) return ['Mára kész', 'dim'];
+      const [safe] = lurePlan(uw).safe;
+      return safe ? [`Csald be: ${safe.p.n} (${pct(safe.chance)})`, 'good'] : ['Nincs biztos célpont', 'mid'];
+    },
+    daily() {
+      const done = dailyState().done.length;
+      return [`${done}/${DAILY.length} kész`, done === DAILY.length ? 'good' : 'dim'];
+    },
+    start() {
+      if (me.level > 100) return null;
+      const steps = startSteps();
+      return steps.length ? [`${steps.filter((s) => s.done).length}/${steps.length} lépés kész`, 'dim'] : null;
+    },
+    guide() {
+      const count = albumCount();
+      return me.level < 100 ? [GUIDE.findLast(([from]) => me.level >= from)?.[1] ?? 'Kezdés', 'dim'] : count ? [`Album ${share(count / ALBUM_TOTAL)}`, 'dim'] : ASK('album');
+    },
+    plan(o) {
+      const { free } = mushroomPlan(o.plan);
+      return free < 0 ? [`28 nap alatt ${-free} gomba hiányzik`, 'bad'] : [`28 nap múlva marad ${free}`, 'dim'];
+    },
+    setup: () => ['Csomagok, VIP, napi sör', 'dim'],
+    vip: () => ['Kis kerethez: Mushroom Picker', 'dim'],
+    cls: () => ['Berserker', 'dim'],
+  };
+
+  // [csoport, [[azonosító, cím], …]]; az utolsó csoport alapból csukva van.
+  const CARDS = [
+    ['Ma', [['exped', 'Expedíció'], ['event', 'Esemény'], ['spend', 'Gomba'], ['stat', 'Arany'], ['gear', 'Bolt és hátizsák'], ['daily', 'Napi rutin'], ['start', 'Szerverkezdés']]],
+    ['Album', [['target', 'Kit támadj'], ['roster', 'Szerverlista'], ['auto', 'Automata támadás (teszt)']]],
+    ['Harcok', [['dungeon', 'Kazamaták'], ['team', 'Torony, árnyék, Forgószél'], ['pets', 'Állatok'], ['hell', 'Alvilág']]],
+    ['Fejlesztés', [['upgrade', 'Leggyengébb tárgyad'], ['fort', 'Erőd']]],
+    ['Ritkán kell', [['guide', 'Hol tartasz'], ['plan', 'Gombaterv'], ['setup', 'Csomagok'], ['vip', 'VIP'], ['cls', 'Kaszt új szerverre']]],
+  ];
+
+  // ---------- Külön ablak a részletekhez ----------
   const HELPER_CSS = `
     * { box-sizing: border-box; }
-    body { margin: 0; padding: 16px; font: 15px/1.5 system-ui, sans-serif; color: #f3ead7; background: #19120b; }
-    h1 { font-size: 20px; margin: 0; } h2 { font-size: 16px; margin: 0 0 8px; color: #e8bf72; }
-    #top { display: flex; flex-wrap: wrap; gap: 4px 18px; align-items: baseline; margin-bottom: 14px; }
-    #grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(400px, 100%), 1fr)); gap: 14px; align-items: start; }
-    section { background: #261b10; border: 1px solid #5d4524; border-radius: 8px; padding: 12px 14px; min-width: 0; overflow-x: auto; }
-    section.wide { grid-column: 1 / -1; }
-    summary { cursor: pointer; color: #e8bf72; margin: 8px 0; }
-    ul { margin: 0; padding-left: 20px; } li { margin: 4px 0; } p { margin: 6px 0; }
-    tr.text td { text-align: left; vertical-align: top; }
-    .todo { list-style: none; padding: 0; } .todo li { padding: 6px 10px; border-left: 4px solid #6d5733; background: #2f2214; }
-    .todo .now { border-color: #8fe06a; } .todo .soon { border-color: #ffc65c; }
-    .tag { font-weight: 700; margin-right: 6px; }
-    table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
-    th, td { padding: 4px 8px; text-align: right; border-top: 1px solid #46341d; } th { border: 0; color: #c8b48f; font-weight: 600; }
-    th:first-child, td:first-child { text-align: left; } td.name { cursor: copy; }
+    body { margin: 0; padding: 14px 16px 24px; font: 14px/1.45 system-ui, sans-serif; color: #f3ead7; background: #19120b; }
+    #top { display: flex; flex-wrap: wrap; gap: 2px 16px; align-items: baseline; color: #c8b48f; } #top b { font-size: 18px; color: #f3ead7; }
+    .group > h3, .group > summary { margin: 16px 0 6px; font-size: 13px; font-weight: 600; color: #b7a585; } .group > summary { cursor: pointer; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(250px, 100%), 1fr)); gap: 8px; align-items: start; }
+    .card { background: #261b10; border: 1px solid #46341d; border-radius: 8px; min-width: 0; }
+    .card > summary { list-style: none; cursor: pointer; padding: 8px 12px; } .card > summary:hover { background: #2f2214; border-radius: 8px; }
+    .card h2 { font-size: 12px; font-weight: 600; margin: 0; color: #c8a466; } .gist { display: block; font-size: 15px; }
+    .card[open] { grid-column: 1 / -1; border-color: #8a672f; } .more { padding: 2px 12px 12px; overflow-x: auto; }
+    .note { float: right; width: 17px; height: 17px; border: 1px solid #7d6c50; border-radius: 50%; font: italic 11px/15px Georgia, serif; text-align: center; color: #c8b48f; cursor: help; }
+    ul { margin: 0; padding-left: 20px; } li { margin: 2px 0; } p { margin: 6px 0; } .more b { display: block; margin-top: 8px; }
+    .tips summary { cursor: pointer; color: #c8a466; margin: 8px 0 4px; }
+    table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; margin: 4px 0; }
+    th, td { padding: 4px 8px; text-align: right; border-top: 1px solid #3a2b18; } th { border: 0; color: #b7a585; font-weight: 600; }
+    th:first-child, td:first-child { text-align: left; padding-left: 0; } td.name { cursor: copy; } tr[title] { cursor: help; }
     select, input { font: inherit; color: inherit; background: #553d20; border: 1px solid #a57c3b; border-radius: 4px; padding: 2px 6px; max-width: 100%; }
-    button { font: inherit; color: inherit; background: #6d4d22; border: 1px solid #a57c3b; border-radius: 4px; padding: 4px 12px; cursor: pointer; }
+    button { font: inherit; color: inherit; background: #6d4d22; border: 1px solid #a57c3b; border-radius: 4px; padding: 3px 12px; cursor: pointer; }
     button:disabled { opacity: .5; cursor: default; } a { color: #e8bf72; } .bar { display: flex; flex-wrap: wrap; gap: 8px; }
-    label { display: flex; justify-content: space-between; gap: 10px; margin: 6px 0; align-items: center; }
+    label { display: flex; justify-content: space-between; gap: 10px; margin: 6px 0; align-items: center; max-width: 520px; }
     label.check { justify-content: flex-start; margin: 3px 0; }
-    .new, .good { color: #8fe06a; } .new { font-weight: 700; } .mid, .warn { color: #ffc65c; } .bad { color: #ff8d7a; } .dim { color: #b7a585; font-size: 13px; }
+    .new, .good { color: #8fe06a; } .new { font-weight: 700; } .mid, .warn { color: #ffc65c; } .bad { color: #ff8d7a; } .dim { color: #b7a585; }
+    [hidden] { display: none !important; }
   `;
-  let helper = null; // { win, parts, planFor }
+  let helper = null; // { win, top, parts, planFor, roster, auto }
 
   function openHelper() {
     const win = window.open('', 'sfSeged', 'popup,width=960,height=900');
     if (!win) {
-      info.replaceChildren(el('div', { className: 'warn', textContent: 'A Firefox letiltotta az ablakot. Engedélyezd a felugró ablakokat az sfgame.net oldalon.' }));
+      window.alert('A böngésző letiltotta a Részletek ablakot. Engedélyezd a felugró ablakokat az sfgame.net oldalon.');
       return;
     }
     inDoc(win.document, () => buildHelper(win));
@@ -3983,155 +4526,143 @@
   }
 
   function buildHelper(win) {
-    const part = (heading, wide) => {
-      const content = el('div');
-      return { section: el('section', { className: wide ? 'wide' : '' }, el('h2', { textContent: heading }), content), content };
+    const parts = {};
+    const card = ([key, heading]) => {
+      const gist = el('span', { className: 'gist' });
+      const note = el('span', { className: 'note', textContent: 'i', hidden: true });
+      const content = el('div', { className: 'more' });
+      const section = el('details', { className: 'card', open: Boolean(ui.cards[key]) }, el('summary', {}, note, el('h2', { textContent: heading }), gist), content);
+      section.addEventListener('toggle', () => {
+        if (Boolean(ui.cards[key]) === section.open) return;
+        ui.cards = { ...ui.cards, [key]: section.open };
+        store('ui', ui);
+        render();
+      });
+      parts[key] = { section, gist, note, content };
+      return section;
     };
-    const parts = {
-      todo: part('Most ezt csináld', true), exped: part('Expedíció: melyiket válaszd?', true), start: part('Kezdési sorrend lépésről lépésre', true), event: part('Események: mit üss most, és mit tartogass?', true), spend: part('Mire költsd a gombádat?', true), stat: part('Mire költsd az aranyadat?', true), roster: part('Legjobb albumcélpontok a szerverlistából', true), upgrade: part('Melyik tárgyad maradt le a legjobban?', true), gear: part('Mi van most a boltban és a hátizsákodban?', true), pets: part('Állatok kazamatája', true), hell: part('Alvilág: kit csalj be?', true), team: part('Torony, árnyékvilág, Forgószél', true), dungeon: part('Kazamaták'), target: part('Kit támadj az albumért'),
-      setup: part('Mit veszel meg?'), plan: part('Gombaterv 28 napra'),
-      vip: part('Melyik VIP éri meg?'), daily: part('Napi rutin'), fort: part('Erőd: mit építs?'), guide: part('Hol tartasz?'), cls: part('Melyik kasztot válaszd új szerveren?'),
-    };
+    const groups = CARDS.map(([name, cards], i) => (i === CARDS.length - 1
+      ? el('details', { className: 'group' }, el('summary', { textContent: name }), el('div', { className: 'grid' }, ...cards.map(card)))
+      : el('div', { className: 'group' }, el('h3', { textContent: name }), el('div', { className: 'grid' }, ...cards.map(card)))));
     const doc = win.document;
-    doc.title = 'SF segéd';
     doc.documentElement.lang = 'hu';
     doc.head.replaceChildren(doc.createElement('title'), el('style', { textContent: HELPER_CSS }));
     doc.title = 'SF segéd';
-    parts.top = { content: el('div', { id: 'top' }) };
-    doc.body.replaceChildren(parts.top.content, el('div', { id: 'grid' }, ...Object.values(parts).filter((p) => p.section).map((p) => p.section)));
-    helper = { win, parts, planFor: null };
+    const top = el('div', { id: 'top' });
+    doc.body.replaceChildren(top, ...groups);
+    helper = { win, top, parts, planFor: null };
   }
   window.addEventListener('pagehide', () => {
-    if (helper && !helper.win.closed) helper.parts.top.content.replaceChildren(el('b', { className: 'warn', textContent: 'A játék oldala bezárult vagy újratöltött. Nyisd meg újra ezt az ablakot a játékban a „Segéd ablak” gombbal.' }));
+    if (helper && !helper.win.closed) helper.top.replaceChildren(el('b', { className: 'warn', textContent: 'A játék bezárult vagy újratöltött. Nyisd meg újra a „Részletek” gombbal.' }));
   });
   // A visszaszámlálások frissítése
   setInterval(() => {
-    if (helper && !helper.win.closed && me) scheduleRender();
+    if (me && (ui.open || (helper && !helper.win.closed))) scheduleRender();
   }, 15000);
 
   const items = (texts) => el('ul', {}, ...texts.map((t) => el('li', { textContent: t })));
   const para = (textContent, className = '') => el('p', { textContent, className });
 
-  function renderHelper(all) {
+  function renderHelper(o) {
     if (!helper) return;
     if (helper.win.closed) {
       helper = null;
       return;
     }
-    inDoc(helper.win.document, () => fillHelper(all));
+    inDoc(helper.win.document, () => fillHelper(o));
   }
 
-  function fillHelper(all) {
+  function fillHelper(o) {
     const { parts } = helper;
-    // Ami nem változott, azt nem cseréljük le: így nyitva marad a lenyitott rész, és megmarad a kijelölés.
+    if (!o) {
+      swap(helper.top, el('b', { textContent: 'Várok a bejelentkezésre a játékban…' }));
+      return;
+    }
+    const { all, plan, dungeonList } = o;
+    swap(helper.top, el('b', { textContent: me.name }),
+      ...[`${me.level}. szint${myFighter ? ` ${CLASSES[myFighter.cls].name.toLowerCase()}` : ''}`, me.mush === undefined ? null : `${me.mush} gomba`,
+        me.gold === undefined ? null : `${me.gold.toLocaleString('hu')} arany`, me.thirst === undefined ? null : `${me.thirst} kalandvágy`,
+        me.beerMax ? `${me.beers}/${me.beerMax} sör` : null].filter(Boolean).map((t) => el('span', { textContent: t })));
+
+    // A forrásokat és megjegyzéseket (halvány bekezdések) az „i” jel mutatja, hogy ne foglalják a helyet.
     const put = (key, ...nodes) => {
-      const { content } = parts[key];
-      const html = nodes.map((n) => n.outerHTML).join('');
-      if (content.sfHtml === html) return;
-      content.sfHtml = html;
-      content.replaceChildren(...nodes);
+      const notes = nodes.filter((n) => n.tagName === 'P' && n.className === 'dim');
+      parts[key].note.title = notes.map((n) => n.textContent).join('\n\n');
+      parts[key].note.hidden = !notes.length;
+      swap(parts[key].content, ...nodes.filter((n) => !notes.includes(n)));
     };
-    // Egy hibás rész ne vigye magával a többit.
-    const safe = (key, fn) => {
+    const details = {
+      exped: () => renderExpedition(put), event: () => renderEvents(put, dungeonList, plan), spend: () => renderSpending(put, dungeonList, plan), stat: () => renderGold(put, dungeonList),
+      gear: () => renderGear(put, dungeonList), daily: () => renderDaily(parts.daily.content), start: () => renderStart(put),
+      target: () => renderTargets(put, all), roster: () => renderRoster(parts.roster.content), auto: () => renderAuto(parts.auto.content),
+      dungeon: () => renderDungeons(put, dungeonList), team: () => renderTeam(put), pets: () => renderPets(put), hell: () => renderHell(put),
+      upgrade: () => renderUpgrade(put), fort: () => renderFort(put), guide: () => renderGuide(put, dungeonList), plan: () => renderPlan(put, plan), vip: () => renderVip(put, plan),
+      cls: () => put('cls', items(CLASS_ADVICE), para('Saját szimuláció alapján, nem hivatalos rangsor.', 'dim')),
+      setup: () => {
+        if (helper.planFor === meKey()) return;
+        helper.planFor = meKey();
+        buildSetup(parts.setup.content, plan);
+      },
+    };
+    for (const [key, part] of Object.entries(parts)) {
+      // Egy hibás rész ne vigye magával a többit.
       try {
-        fn();
+        const gist = GIST[key](o);
+        part.section.hidden = !gist;
+        if (!gist) continue;
+        [part.gist.textContent, part.gist.className] = [gist[0], `gist ${gist[1]}`];
+        if (part.section.open) details[key]();
       } catch (e) {
         console.warn('[SF Album] hibás rész:', key, e);
-        parts[key].content.sfHtml = null;
-        parts[key].content.replaceChildren(para(`Hiba ebben a részben, írd meg nekem: ${e.message}`, 'bad'));
+        [part.gist.textContent, part.gist.className] = ['Hiba ebben a részben', 'gist bad'];
+        swap(part.content, para(e.message, 'bad'));
       }
-    };
-    if (!me) {
-      put('top', el('h1', { textContent: 'Várok a bejelentkezésre a játékban…' }));
-      return;
     }
-    const plan = planOf();
-    const dungeonList = dungeons();
-
-    put('top', el('h1', { textContent: me.name }),
-      ...[`${me.level}. szint${myFighter ? ` ${CLASSES[myFighter.cls].name.toLowerCase()}` : ''}`,
-        me.mush === undefined ? null : `${me.mush} gomba`, me.gold === undefined ? null : `${me.gold.toLocaleString('hu')} arany`,
-        me.thirst === undefined ? null : `${me.thirst} kalandvágy`, me.beerMax ? `${me.beers}/${me.beerMax} sör` : null,
-        `${owned.size} albumtárgy`, `SF Album ${VERSION}`].filter(Boolean).map((t) => el('span', { textContent: t })));
-
-    const label = { now: 'Most', soon: 'Hamarosan', tip: 'Tipp' };
-    safe('todo', () => {
-    const tasks = todo(all, dungeonList, plan);
-    put('todo', tasks.length ? el('ul', { className: 'todo' }, ...tasks.map(([kind, text]) =>
-      el('li', { className: kind }, el('span', { className: 'tag', textContent: label[kind] }), text)))
-      : para('Kattints körbe a játékban (karakter, fogadó, aréna, kazamata), hogy lássam az adataidat.'));
-    });
-
-    safe('exped', () => renderExpedition(put));
-    safe('start', () => renderStart(put));
-    safe('event', () => renderEvents(put, dungeonList, plan));
-    safe('spend', () => renderSpending(put, dungeonList, plan));
-    safe('stat', () => renderGold(put, dungeonList));
-    safe('roster', () => renderRoster(parts.roster.content));
-    safe('upgrade', () => renderUpgrade(put));
-    safe('gear', () => renderGear(put, dungeonList));
-    safe('fort', () => renderFort(put));
-    safe('pets', () => renderPets(put));
-    safe('hell', () => renderHell(put));
-    safe('team', () => renderTeam(put));
-
-    put('dungeon', dungeonList.length ? tableOf(['Kazamata', 'Következő ellenfél', 'Szint', 'Esély'], dungeonList.map((d) =>
-      el('tr', {}, el('td', { textContent: `${d.name} ${d.floor}/10` }), el('td', { textContent: d.boss ? `${d.boss[0]} (${CLASSES[d.boss[1]].name.toLowerCase()})` : 'Saját tükörképed' }),
-        el('td', { textContent: d.boss?.[2] ?? '–' }), el('td', { className: tone(d.chance), textContent: d.boss ? pct(d.chance) : '–' }))))
-      : para('Még nincs nyitott kazamatád, vagy még nem láttam az adatait. Nyisd meg a kazamatákat a játékban.'),
-    para('Szimulált harcokból számolt becslés, néhány százalékot tévedhet. A torony és az árnyékvilág külön részben van.', 'dim'));
-
-    const rows = targetRows(all, 15);
-    const foes = arenaFoes();
-    put('target', ...(foes.length ? [tableOf(['Aréna most', ...HEADS.slice(1)], rowsOf(foes))] : []), ...(myFighter ? [] : [para(whyNoChance(), 'warn')]), rows.length ? tableOf(HEADS, rows) : para('Nincs a szűrőnek megfelelő célpont. Nézz meg játékosokat a Dicsőségcsarnokban.'),
-      para('Névre kattintva kimásolod, aztán a Dicsőségcsarnok keresőjébe beillesztheted. A „Hely” a ranglistás helyezés a megnézéskor. A szűrőt a játékban lévő panelen állíthatod.', 'dim'));
-
-    if (helper.planFor !== meKey()) {
-      helper.planFor = meKey();
-      buildSetup(parts.setup.content, plan);
-    }
-    renderPlan(put, plan);
-    renderVip(put, plan);
-    put('cls', items(CLASS_ADVICE), para('Saját szimuláció alapján, nem hivatalos rangsor. Az élmezőnyön belül pár százalék a különbség.', 'dim'));
-
-    renderDaily(parts.daily.content);
-    safe('guide', () => renderGuide(put, dungeonList));
   }
 
+  function renderDungeons(put, dungeonList) {
+    const real = dungeonList.filter((d) => d.chance === null || d.chance >= 0.01).slice(0, 6);
+    put('dungeon', ...(dungeonStop() ? [para(`Kazamatastop a ${STOP.to}. szintig: hosszú távon így több XP-t hoznak az expedíciók.`, 'warn')] : []),
+      real.length ? tableOf(['Kazamata', 'Ellenfél', 'Szint', 'Esély'], real.map((d) => el('tr', {}, el('td', { textContent: `${d.name} ${d.floor}/10` }),
+        el('td', { textContent: d.boss ? d.boss[0] : 'Saját tükörképed' }), el('td', { textContent: d.boss?.[2] ?? '–' }), el('td', { className: tone(d.chance), textContent: d.boss ? pct(d.chance) : '–' }))))
+        : para(dungeonList.length ? 'Most mindegyik nyitott kazamatád túl erős.' : 'Nyisd meg a kazamatákat a játékban.'),
+      para('Szimulált harcokból számolt becslés, néhány százalékot tévedhet.', 'dim'));
+  }
+
+  function renderTargets(put, all) {
+    const rows = targetRows(all, 10);
+    const foes = arenaFoes();
+    put('target', ...(foes.length ? [tableOf(['Aréna most', ...HEADS.slice(1)], rowsOf(foes))] : []),
+      rows.length ? tableOf(HEADS, rows) : para('Nincs a szűrőnek megfelelő célpont. Nézz meg játékosokat a Dicsőségcsarnokban.'),
+      para('A névre kattintva kimásolod, és a Dicsőségcsarnok keresőjébe illesztheted. A szűrőt a játékon lévő ablakban állíthatod.', 'dim'));
+  }
+
+  /** Amire ma gombát érdemes költeni: [[mi, hány gomba], …] */
+  const spendToday = (s) => [s.wantMount && me.mush >= MOUNT_COST && ['hátas', MOUNT_COST], s.vip ? null : s.beers > 0 && [`${s.beers} sör`, s.beers], s.rerolls > 0 && [`${s.rerolls} boltfrissítés`, s.rerolls]].filter(Boolean);
   function renderSpending(put, dungeonList, plan) {
-    if (!me.raw.save || me.mush === undefined) {
-      put('spend', para('Lépj be újra a játékba, hogy lássam a gombádat és a szintedet.'));
-      return;
-    }
+    if (!me.raw.save || me.mush === undefined) return put('spend', para('Lépj be újra a játékba, hogy lássam a gombádat.'));
     const s = spending(dungeonList, plan);
-    const today = [s.wantMount && me.mush >= MOUNT_COST && `hátas (${MOUNT_COST})`, !s.vip && s.beers > 0 && `${s.beers} sör (${s.beers})`, s.rerolls > 0 && `legfeljebb ${s.rerolls} boltfrissítés (${s.rerolls})`].filter(Boolean);
-    const sum = (s.wantMount && me.mush >= MOUNT_COST ? MOUNT_COST : 0) + (s.vip ? 0 : s.beers) + s.rerolls;
+    const today = spendToday(s);
+    const worth = s.rows.filter((r) => r.cls !== 'dim' && r.value !== null);
     const known = [`${s.p.lvl}. szint`, `album ${share(s.p.book)}`, me.guildXp === undefined ? 'klánbónusz ismeretlen (nyisd meg a klánodat)' : `klánbónusz +${me.guildXp}%`, `hátas ×${String(s.p.mount).replace('.', ',')}`];
-    put('spend',
-      para(today.length ? `Ma ennyit költs, összesen ${sum} gombát (${me.mush} van): ${today.join(', ')}.` : `Ma ne költs gombát. Most ${me.mush} van.`, 'good'),
-      tableOf(['Mire', '1 gomba hozama', 'Neked most'], s.rows.map((r) => el('tr', {}, el('td', { textContent: r.name }),
-        el('td', { textContent: r.value === null ? '–' : `${share(r.value)} szint` }), el('td', { className: r.cls, textContent: r.text })))),
-      para('Mennyi a következő szint?'),
-      tableOf(['Napi sör', 'Idő', 'Gomba összesen'], levelCost(s.p, s.vip).map((c) => el('tr', {}, el('td', { textContent: c.beers ? `${c.beers} sör` : 'csak az ingyen 100 kalandvágy' }),
-        el('td', { textContent: c.days < 1 ? '1 napon belül' : `kb. ${c.days < 10 ? c.days.toFixed(1).replace('.', ',') : Math.round(c.days)} nap` }), el('td', { textContent: c.mush })))),
-      para(`Ebből számoltam: ${known.join(', ')}. Az XP-képletek közösségi mérések, csak az expedíciót nézik. A boltfrissítések száma az én ökölszabályom.`, 'dim'));
+    put('spend', para(today.length ? `Ma összesen ${today.reduce((sum, [, n]) => sum + n, 0)} gomba (${me.mush} van).` : `Ma ne költs gombát (${me.mush} van).`),
+      ...(worth.length ? [tableOf(['Mire', '1 gomba ennyit ér'], worth.map((r) => el('tr', { title: r.text }, el('td', { textContent: r.name }), el('td', { textContent: `${share(r.value)} szint` }))))] : []),
+      tableOf(['A következő szint', 'Idő', 'Gomba'], levelCost(s.p, s.vip).map((c) => el('tr', {}, el('td', { textContent: c.beers ? `napi ${c.beers} sörrel` : 'sör nélkül' }),
+        el('td', { textContent: c.days < 1 ? '1 napon belül' : `${c.days < 10 ? c.days.toFixed(1).replace('.', ',') : Math.round(c.days)} nap` }), el('td', { textContent: c.mush })))),
+      para(`Ebből számoltam: ${known.join(', ')}. Az XP-képletek közösségi mérések.`, 'dim'));
+    return undefined;
   }
 
   function renderGold(put, dungeonList) {
     const g = goldPlan(dungeonList);
-    if (!g) {
-      put('stat', para('Nyisd meg a karakterlapodat, hogy lássam az aranyadat és a tulajdonságaidat.'));
-      return;
-    }
-    const buys = g.rows.filter((r) => r.points > 0);
-    put('stat',
-      ...(g.item ? [para(`Először vedd meg: ${SLOT_NAMES[g.item.slot].toLowerCase()} (${g.item.where.toLowerCase()}, ${g.item.gold.toLocaleString('hu')} arany, +${Math.round(g.item.gain * 100)}%). Aranyanként ez többet ad, mint a tulajdonságok.`, 'good')] : []),
-      para(buys.length ? `${g.item ? 'A maradékból' : `A ${me.gold.toLocaleString('hu')} aranyadból`}: ${buys.map((r) => `+${r.points} ${r.name.toLowerCase()}`).join(', ')}.` : 'Tulajdonságra most nincs elég aranyad.', buys.length ? 'good' : ''),
+    if (!g) return put('stat', para('Nyisd meg a karakterlapodat, hogy lássam az aranyadat.'));
+    const bard = CLASSES[myFighter.cls].name === 'Bárd';
+    put('stat', ...(g.item ? [para(`Előbb vedd meg: ${SLOT_NAMES[g.item.slot].toLowerCase()} (${g.item.where.toLowerCase()}, ${g.item.gold.toLocaleString('hu')} arany).`, 'good')] : []),
       tableOf(['Tulajdonság', 'Következő pont ára', 'Vegyél'], g.rows.map((r) => el('tr', {}, el('td', { textContent: r.name }), el('td', { textContent: `${Math.round(r.price).toLocaleString('hu')} arany` }),
-        el('td', { className: r.points ? 'good' : 'dim', textContent: r.points ? `+${r.points}` : 'most ne' })))),
-      para(`Együtt kb. +${share(g.gain)} harci erő.${g.target ? ` ${g.target.boss[0]} ellen: ${pct(g.before)} → ${pct(g.after)}.` : ''}`),
-      para(`Ökölszabály Zsombeytől: ${CLASSES[myFighter.cls].name === 'Bárd' ? '75/25' : '50/50'} fő tulajdonság és állóképesség${CLASSES[myFighter.cls].name === 'Bárd' ? '' : ', 10 millió arany/pont fölött 60/40'}. Ha hosszú távra építesz, ez a biztosabb.`, 'dim'),
-      para('Az elosztás a sebzésedet és az életerődet együtt növeli a lehető legolcsóbban. Ha az ár nem egyezik a játékkal, szólj.', 'dim'));
+        el('td', { className: r.points ? 'good' : 'dim', textContent: r.points ? `+${r.points}` : '–' })))),
+      ...(g.gain > 0 ? [para(`Összesen kb. +${share(g.gain)} harci erő.${g.target ? ` ${g.target.boss[0]} ellen ${pct(g.before)} → ${pct(g.after)}.` : ''}`)] : []),
+      para(`Ökölszabály Zsombeytől: ${bard ? '75/25' : '50/50'} fő tulajdonság és állóképesség${bard ? '' : ', 10 millió arany/pont fölött 60/40'}. Az elosztás a sebzésedet és az életerődet együtt növeli a legolcsóbban.`, 'dim'));
+    return undefined;
   }
 
   /** Az albumod a szinteden reálisan elérhetőhöz képest. */
@@ -4172,78 +4703,29 @@
   }
 
   function renderUpgrade(put) {
-    if (!me.raw.equip || !myFighter) {
-      put('upgrade', para('Nyisd meg a karakterlapodat a játékban, hogy lássam a felszerelésedet.'));
-      return;
-    }
-    const nodes = [];
-    if (!me.maxQ) nodes.push(para('Nyisd meg a fegyverboltot a játékban, mert onnan tudom, mi most a legmagasabb elérhető tárgyminőség.', 'warn'));
-    const rows = upgradePlan();
-    const top = rows.find((r) => r.gain >= 0.05);
-    if (me.maxQ) {
-      const empties = rows.filter((r) => r.empty).map((r) => r.name.toLowerCase());
-      nodes.push(para(`A boltban most legfeljebb ${me.maxQ} minőségű tárgy jöhet.${empties.length ? ` Üres helyed van: ${empties.join(', ')}. Ide bármilyen neked való tárgy jó.` : ''}${top ? ` A legtöbbet most ez érné: ${top.name.toLowerCase()} (kb. +${Math.round(top.gain * 100)}% harci erő).` : ''}`, 'good'));
-    }
-    nodes.push(tableOf(['Hely', 'Minőség', 'Csere haszna', 'Ilyet keress', 'Most kapható'], rows.map((r) => {
-      const grade = r.empty ? ['üres', 'bad'] : r.gain === null ? ['?', ''] : r.gain >= 0.15 ? [`kb. +${Math.round(r.gain * 100)}%`, 'good']
-        : r.gain >= 0.05 ? [`kb. +${Math.round(r.gain * 100)}%`, 'mid'] : ['kevés', 'dim'];
+    const rows = upgradePlan().filter((r) => r.empty || r.gain >= 0.05 || r.offer);
+    put('upgrade', rows.length ? tableOf(['Hely', 'Minőség', 'Csere haszna', 'Most kapható'], rows.map((r) => {
       const [text, cls] = r.offer ? verdict(r.offer) : ['nincs jobb', 'dim'];
-      return el('tr', {},
-        el('td', { textContent: r.name }),
+      return el('tr', { title: `${r.empty ? 'Most üres.' : `Most: ${itemText(r.old)}.`}${r.ideal && r.gain >= 0.05 ? ` Ilyet keress: ${itemText(r.ideal)}.` : ''}` }, el('td', { textContent: r.name }),
         el('td', { textContent: `${r.empty ? '–' : r.q || '?'} / ${me.maxQ ?? '?'}` }),
-        el('td', { className: grade[1], textContent: grade[0] }),
-        el('td', { textContent: r.ideal && r.gain >= 0.05 ? `kb. ${itemText(r.ideal)}` : '–', title: r.empty ? '' : `Most: ${itemText(r.old)}` }),
-        el('td', { className: cls, textContent: r.offer ? `${r.offer.where}: +${Math.round(r.offer.gain * 100)}%, ${text.toLowerCase()}` : text }));
-    })), para('Becslés: a mostani tárgyadat számolom át a bolti legmagasabb minőségre, neked hasznos tulajdonsággal. A boltban ennél gyengébb és jobb is jöhet, ezért vásárlás előtt mindig az utolsó oszlopot nézd. A drágakövet a mostanival számolom.', 'dim'));
-    put('upgrade', ...nodes);
+        el('td', { className: r.empty ? 'bad' : r.gain >= 0.15 ? 'good' : r.gain >= 0.05 ? 'mid' : 'dim', textContent: r.empty ? 'üres' : r.gain === null ? '?' : r.gain >= 0.05 ? gainText(r.gain) : 'kevés' }),
+        el('td', { className: cls, textContent: r.offer ? `${r.offer.where}: ${gainText(r.offer.gain)}, ${text.toLowerCase()}` : text }));
+    })) : para(me.maxQ ? 'Minden tárgyad közel van a bolti legjobbhoz.' : 'Nyisd meg a fegyverboltot a játékban, onnan tudom a legmagasabb elérhető minőséget.'),
+    para('Becslés: a mostani tárgyadat számolom át a bolti legmagasabb minőségre. Vidd az egeret egy sorra a részletekhez.', 'dim'));
   }
 
-  let gearChance = { key: '', text: '' };
-  function renderGear(put, dungeonList) {
-    const all = gearAdvice();
-    const rows = all.filter((r) => r.gain >= 0.02).slice(0, 8);
-    const nodes = [];
-    if (!me.raw.equip) nodes.push(para('Nyisd meg a karakterlapodat a játékban, hogy lássam a felszerelésedet.'));
-    else if (!me.shopW && !me.shopM && !me.bag) nodes.push(para('Nyisd meg a fegyverboltot és a varázsboltot a játékban, aztán itt látod az összehasonlítást.'));
-    else if (!rows.length) nodes.push(para('Most nincs a boltokban és a hátizsákodban jobb tárgy. Ne frissíts gombáért, éjfélkor ingyen új kínálat jön.'));
-    else {
-      nodes.push(tableOf(['Hely', 'Hol van', 'Új tárgy', 'Harci erő', 'Ár', 'Mit tegyél'], rows.map((r) => {
-        const [text, cls] = verdict(r);
-        return el('tr', {},
-          el('td', { textContent: r.slot === 9 && myFighter.cls === ASSASSIN ? 'Második fegyver' : SLOT_NAMES[r.slot] }),
-          el('td', { textContent: r.where }),
-          el('td', { textContent: itemText(r.item), title: r.empty ? 'Most üres ez a hely' : `Most: ${itemText(r.old)}` }),
-          el('td', { textContent: `+${Math.round(r.gain * 100)}%` }),
-          el('td', { textContent: r.where === 'Hátizsák' ? 'megvan' : [r.gold && `${r.gold} arany`, r.mush && `${r.mush} gomba`].filter(Boolean).join(' + ') || 'ingyen' }),
-          el('td', { className: cls, textContent: text }));
-      })));
-      // A legjobb ajánlott csere hatása a következő kazamataellenfélre
-      const best = rows.find((r) => verdict(r)[1] === 'good');
-      const target = dungeonList.find((d) => d.enemy);
-      if (best && target) {
-        const key = [mySig, target.id, target.floor, best.item.join('/')].join('|');
-        if (gearChance.key !== key) {
-          const [a, b] = [winChance(myFighter, target.enemy, 2000), winChance(withItem(best.slot, best.item), target.enemy, 2000)];
-          gearChance = { key, text: `Az első „${verdict(best)[0]}” cserével az esélyed ${target.boss[0]} ellen: ${pct(a)} → ${pct(b)}.` };
-        }
-        nodes.push(para(gearChance.text, 'good'));
-      }
-    }
-    nodes.push(el('details', {}, el('summary', { textContent: 'Mi az a tárgyminőség, és mikor költs gombát tárgyra?' }), items([
-      'A minőség (csillagos szám a tárgyon) lényegében a tárgy szintje: nagyobb szám, nagyobb statok. A boltban a csillag melletti szám mutatja, mi a mostani legjobb elérhető.',
-      'A nagyobb minőség nem mindig jobb neked: rossz tulajdonsággal keveset ér. Ezért a „Harci erő” oszlopot nézd.',
-      'Sorrend: fegyver, aztán az üres helyek, aztán ami a legjobban le van maradva.',
-      'Éjfélkor ingyen frissül a kínálat, gombáért 1 gomba egy frissítés. Hogy neked ma megéri-e, azt a „Mire költsd a gombádat?” rész írja ki.',
-      '25. szinttől a foglalatos tárgyat részesítsd előnyben, mert drágakő kerülhet bele. Az üres foglalat értékét a százalék nem tartalmazza.',
-    ])), para('A százalék becslés: várható sebzés × életerő, azonos szintű ellenféllel számolva. A gombás határ a készletedből és a szintlépésed tempójából jön ki.', 'dim'));
-    put('gear', ...nodes);
+  function renderGear(put) {
+    const rows = gearAdvice().filter((r) => r.gain >= 0.02).slice(0, 5);
+    put('gear', rows.length ? tableOf(['Hely', 'Hol van', 'Javulás', 'Ár', 'Mit tegyél'], rows.map((r) => {
+      const [text, cls] = verdict(r);
+      return el('tr', { title: `Új: ${itemText(r.item)}. ${r.empty ? 'Most üres ez a hely.' : `Most: ${itemText(r.old)}.`}` },
+        el('td', { textContent: r.slot === 9 && myFighter.cls === ASSASSIN ? 'Második fegyver' : SLOT_NAMES[r.slot] }), el('td', { textContent: r.where }), el('td', { textContent: gainText(r.gain) }),
+        el('td', { textContent: r.where === 'Hátizsák' ? '–' : [r.gold && `${r.gold.toLocaleString('hu')} arany`, r.mush && `${r.mush} gomba`].filter(Boolean).join(' + ') || 'ingyen' }), el('td', { className: cls, textContent: text }));
+    })) : para(me.shopW || me.shopM || me.bag ? 'Most nincs jobb tárgy. Éjfélkor ingyen új kínálat jön.' : 'Nyisd meg a fegyverboltot és a varázsboltot a játékban.'),
+    para('A javulás becslés: várható sebzés × életerő, azonos szintű ellenféllel. Vidd az egeret egy sorra a tárgy adataihoz. Az üres foglalat értékét nem tartalmazza.', 'dim'));
   }
 
   function renderFort(put) {
-    if (me.level < 25) {
-      put('fort', para('Az erőd a 25. szinten nyílik. Előtte nincs vele dolgod.'));
-      return;
-    }
     const f = fortressAdvice();
     const nodes = [];
     if (!f) nodes.push(para('Nyisd meg az erődödet a játékban, hogy lássam, mi épült már meg.'));
@@ -4255,7 +4737,7 @@
         el('td', { className: n.cost ? (n.lack.length ? 'mid' : 'good') : '', textContent: n.cost ? (n.lack.length ? `hiányzik ${n.lack.join(', ')}` : 'megépítheted') : '–' })))));
       if (f.mine > 1 && me.level < 70) nodes.push(para('A drágakőbányádat a 70. szintig ne fejleszd tovább: drágább és lassabb lesz a bányászat.', 'warn'));
     }
-    nodes.push(items([
+    nodes.push(tips([
       'Drágakőbánya: maradjon 1. szinten legalább a 70. szintig. Így olcsó és gyors, és szintlépéskor könnyen cseréled a köveket. Folyamatosan bányássz.',
       'Védművek (fal), íjászok céhe, mágusok tornya: ne építsd. Ha megtámadnak, 24 óra védelmet kapsz, és csak a termelőépületekből visznek.',
       'Laktanya 6. szintig: 18 katona. Mindig 1 katonával támadj, ha azzal nyersz.',
@@ -4293,7 +4775,7 @@
     const use = [];
     if (plan.vip !== 'none') use.push('A VIP-státusz alatt ingyen sör és két ingyenes hátas jár. Mindkét hátast vedd ki, mielőtt lejár.');
     if (plan.vip !== 'none' && plan.vipState === 'plan') use.push('A VIP napjai a vásárlás utáni naptól számítanak, az előny viszont azonnal él: éjfél után vedd meg, ne este.');
-    use.push('A mai, rád számolt sorrendet a „Mire költsd a gombádat?” rész mutatja. Itt azt látod, hogyan alakul a készleted, ha a beállított napi sört iszod.');
+    use.push('A mai, rád számolt sorrendet a „Gomba” kártya mutatja. Itt azt látod, hogyan alakul a készleted, ha a beállított napi sört iszod.');
     put('plan', tableOf(['Tétel', 'Gomba'], [
       row('Most van', me.mush ?? 0), ...p.income.map(([name, n]) => row(name, n)),
       row('Hátas', -p.mounts), row(`Sör (${HORIZON - Math.min(HORIZON, p.vipDays)} nap VIP nélkül)`, -p.beers),
@@ -4303,7 +4785,7 @@
       : para(me.level <= 11
         ? `Szabadon elkölthető: ${p.free} gomba. Ebből az első napon legfeljebb ${dayOne} mehet albumtámadásra a 10. szinten, a többi a következő hetekre marad.`
         : `A 28 nap végére marad: ${p.free} gomba.`, 'good'),
-    items(use),
+    tips(use),
     para('A talált gombákat nem számolom bele. A csomagok tartalmát és árát vásárlás előtt nézd meg a játékban.', 'dim'));
   }
 
@@ -4323,18 +4805,22 @@
       para('A sör gombában értendő (1 sör = 1 gomba, a tervedben megadott napi sörrel). Az ár a hivatalos leírásból való, nálad más lehet. A 28 napos Special Pack árát nem ismerem, ezért nincs a táblázatban.', 'dim'));
   }
 
-  function renderDaily(target) {
+  const dailyKey = () => `${host}:napi:${me.name}`;
+  function dailyState() {
     const today = new Date().toDateString();
-    const key = `${host}:napi:${me.name}`;
-    let state = load(key, {});
-    if (state.date !== today) state = { date: today, done: [] };
-    target.replaceChildren(...DAILY.map((text, i) => {
-      const input = el('input', { type: 'checkbox', checked: state.done.includes(i) });
+    const state = load(dailyKey(), {});
+    return state.date === today ? state : { date: today, done: [] };
+  }
+  function renderDaily(target) {
+    const { done } = dailyState();
+    swap(target, ...DAILY.map((text, i) => {
+      const input = el('input', { type: 'checkbox', checked: done.includes(i) });
       input.addEventListener('change', () => {
-        state.done = input.checked ? [...state.done, i] : state.done.filter((x) => x !== i);
-        store(key, state);
+        const state = dailyState();
+        store(dailyKey(), { ...state, done: input.checked ? [...state.done, i] : state.done.filter((x) => x !== i) });
+        render();
       });
-      return el('label', { className: 'check' }, input, text);
+      return el('label', { className: `check ${done.includes(i) ? 'dim' : ''}` }, input, text);
     }));
   }
 

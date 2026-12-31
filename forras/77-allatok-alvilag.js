@@ -83,36 +83,15 @@
   };
 
   function renderPets(put) {
-    if (me.level < PET_LEVEL) {
-      put('pets', para(`Az állatok a ${PET_LEVEL}. szinttől jönnek. Addig nincs velük dolgod.`));
-      return;
-    }
     const plan = petPlan();
-    if (!plan) {
-      put('pets', para('Nyisd meg az állatokat a játékban, hogy lássam, melyik hányas szintű.'));
-      return;
-    }
-    const nodes = [];
-    if (!plan.open.length) nodes.push(para('Mind az öt élőhelyet végigvitted.', 'good'));
-    else {
-      if (plan.next) {
-        const n = plan.next;
-        nodes.push(para(petsWait() ? `Az élőhelyi harcokat tartogasd a ${PET_WAIT}–94. szintig, mert ott jóval több XP-t adnak. Addig gyűjts és etess.` : n.chance < 0.01 ? 'Most egyik élőhelyen sincs érdemi esélyed. Etess a lenti táblázat szerint.'
-          : `${plan.ready ? 'Most ingyen harcolhatsz' : `Ingyen ${mins(wait(me.petAt))} múlva`}: ${n.name}, ${n.done + 1}. ellenfél. Küldd be ezt: ${petName(n, n.best)}, esély ${pct(n.chance)}.`, petsWait() || n.chance < 0.01 ? 'warn' : 'good'));
-      }
-      nodes.push(tableOf(['Élőhely', 'Következő ellenfél', 'Ezt küldd be', 'Esély', '50%-hoz etesd'], plan.rows.map((r) => el('tr', {},
-        el('td', { textContent: `${r.name} (${r.count}/20 állat)` }),
-        el('td', { textContent: r.done >= 20 ? 'kész' : `${r.done + 1}/20 (${PET_BOSS_LEVEL[r.done]}. szint)` }),
-        el('td', { textContent: r.best ? `${r.best.pos + 1}. állat (${r.best.lvl}. szint)` : '–' }),
+    if (!plan) return put('pets', para('Nyisd meg az állatokat a játékban, hogy lássam, melyik hányas szintű.'));
+    put('pets', ...(plan.ready || !plan.open.length ? [] : [para(`Ingyenes harc ${mins(wait(me.petAt))} múlva.`)]),
+      tableOf(['Élőhely', 'Ellenfél', 'Küldd be', 'Esély', '50%-hoz etesd'], plan.rows.map((r) => el('tr', {}, el('td', { textContent: r.name }),
+        el('td', { textContent: r.done >= 20 ? 'kész' : `${r.done + 1}/20` }), el('td', { textContent: r.done < 20 && r.best ? `${r.best.pos + 1}. állat` : '–' }),
         el('td', { className: r.done >= 20 ? 'dim' : tone(r.chance), textContent: r.done >= 20 ? '–' : r.count ? pct(r.chance) : 'nincs állatod' }),
-        el('td', { className: 'dim', textContent: r.done >= 20 ? '–' : r.feed ? feedText(r) : r.chance === null ? '…' : r.chance >= PET_GOAL ? 'nem kell' : 'etetéssel nem megy, új állat kell' })))));
-    }
-    nodes.push(items([
-      `Óránként egy élőhelyi harc ingyenes${petsWait() ? '' : ', ezért kis esélynél is próbáld'}. Gombát ne költs rá.`,
-      `Egy állat naponta ${feedsADay()} gyümölcsöt ehet. ${me.maxPet ? `Nálad most ${me.maxPet} a legmagasabb elérhető szint.` : 'A 100. szint fölé csak akkor mehetsz, ha minden élőhelyet feltártál.'}`,
-      'Az alvilági Gladiátorkiképző az állataid kritikus sebzését is növeli, ezért itt is sokat számít.',
-    ]), para('A sorszám az állat helye az élőhely listájában. Az esély szimulációból jön, a képlet közösségi mérés. A szabályok a hivatalos súgóból valók.', 'dim'));
-    put('pets', ...nodes);
+        el('td', { className: 'dim', title: r.feed ? feedText(r) : '', textContent: r.done >= 20 || r.chance >= PET_GOAL ? '–' : r.feed ? `${r.feed.pos + 1}. állat → ${r.feed.need}. szint` : r.chance === null ? '…' : 'új állat kell' })))),
+      para(`A sorszám az állat helye az élőhely listájában. Óránként egy harc ingyenes, egy állat naponta ${feedsADay()} gyümölcsöt ehet. Az esély szimuláció, közösségi képletekkel.`, 'dim'));
+    return undefined;
   }
 
   // Az owntower válasz szerkezete: 3 fejléc, 3 × 148 kísérőadat, utána az alvilág.
@@ -226,69 +205,57 @@
 
   function renderHell(put) {
     const uw = underworld();
-    if (!uw) {
-      put('hell', para(me.level < 125 ? 'Az alvilág később nyílik: végig kell vinned az első kilenc kazamatát (ezután jön a torony), és 10. szintű drágakőbánya kell hozzá.' : 'Nyisd meg az alvilágot a játékban, hogy lássam az egységeidet.'));
-      return;
-    }
-    if (!uw.built) {
-      put('hell', para('Még nincs alvilágod. Az első kilenc kazamata után, 10. szintű drágakőbányával a bányában találhatod meg a Sötétség szívét. Húzd a karakteredre, és megnyílik.'));
-      return;
-    }
-    const left = Math.max(0, LURES - uw.lured);
+    if (!uw?.built) return put('hell', para(uw ? 'Kilenc kazamata után, 10. szintű drágakőbányával találhatod meg a Sötétség szívét a bányában.' : 'Nyisd meg az alvilágot a játékban, hogy lássam az egységeidet.'));
     const plan = lurePlan(uw);
-    const nodes = [para(left ? `Ma még ${left} hőst csalhatsz be. A legtöbb lelket legalább ${uw.lureLevel || '?'}. szintű hősért kapod.` : 'Ma már becsaltad mind az öt hőst. Éjfél után újra lehet.', left ? 'good' : '')];
-    const shown = plan.seen.slice(0, 10);
+    const nodes = [];
+    const shown = plan.seen.filter((t) => t.chance >= 0.5).slice(0, 5);
     if (shown.length) {
-      nodes.push(tableOf(['Csald be', 'Szint', 'Tárgy', 'Esély', 'Lélek', 'Megéri?'], shown.map((t) => el('tr', {}, nameCell(t.p.n), el('td', { textContent: t.p.l }), el('td', { textContent: t.p.i.length }),
-        el('td', { className: tone(t.chance), textContent: pct(t.chance) }), el('td', { textContent: `kb. ${t.souls.toLocaleString('hu')}` }),
-        el('td', { className: t.chance >= LURE_SAFE ? 'good' : 'dim', textContent: t.chance >= LURE_SAFE ? 'igen' : t.chance >= 0.5 ? 'kockázatos' : 'ne' })))));
+      nodes.push(tableOf(['Csald be', 'Szint', 'Esély', 'Lélek'], shown.map((t) => el('tr', {}, nameCell(t.p.n), el('td', { textContent: t.p.l }),
+        el('td', { className: t.chance >= LURE_SAFE ? 'good' : 'mid', textContent: pct(t.chance) }), el('td', { textContent: t.souls.toLocaleString('hu') })))));
     }
-    if (!plan.safe.length) nodes.push(para('Akiket eddig megnéztél, azok közt nincs biztos célpont. Nyiss meg a Dicsőségcsarnokban magas szintű, de alig felszerelt játékosokat.', 'warn'));
+    if (!plan.safe.length) nodes.push(para(`Nincs biztos célpont. ${plan.look.length ? 'Nézd meg ezek profilját:' : `Nyiss meg a Dicsőségcsarnokban ${uw.lureLevel || me.level}. szint körüli, alig felszerelt játékosokat.`}`, 'warn'));
     if (plan.look.length) {
-      nodes.push(para(`Ezeket nézd meg a listából: legfeljebb ${NAKED_ITEMS} tárgy van rajtuk, ezért valószínűleg gyengék. A profiljuk megnyitása után számolok esélyt.`),
-        tableOf(['Név', 'Szint', 'Tárgy', 'Lélek'], plan.look.map((t) => el('tr', {}, nameCell(t.p.n), el('td', { textContent: t.p.l }), el('td', { textContent: t.p.e }), el('td', { textContent: `kb. ${t.souls.toLocaleString('hu')}` })))));
-    } else if (roster?.host !== host) nodes.push(para('Ha fent letöltöd a szerverlistát, abból is ajánlok célpontokat.', 'dim'));
-    nodes.push(para(`Csak ${Math.round(LURE_SAFE * 100)}% fölött csalj: győzelemnél 1-gyel nő a jutalomszinted, vereségnél 5-tel csökken, és lelket sem kapsz.`));
-
+      nodes.push(tableOf(['Nézd meg', 'Szint', 'Tárgy', 'Lélek'], plan.look.slice(0, 5).map((t) => el('tr', {}, nameCell(t.p.n), el('td', { textContent: t.p.l }), el('td', { textContent: t.p.e }), el('td', { textContent: t.souls.toLocaleString('hu') })))));
+    }
     const builds = hellBuilds(uw);
     const keeper = me.hellUnits?.slice(6, 9);
-    const rows = builds.map((b) => [b.name, `${b.from} → ${b.from + 1}`, b.price]);
+    const rows = builds.map((b) => [b.name, `${b.from + 1}. szint`, b.price]);
     if (uw.levels[9] && keeper?.length === 3 && keeper[2] > 0) rows.push(['Őrző erősítése', `${uw.units[2].lvl}. szint`, { gold: Math.floor(keeper[1] / 100), souls: keeper[2] }]);
-    if (uw.building >= 0) nodes.push(para(`Épül: ${HELL[uw.building] ?? 'épület'}${wait(uw.buildEnd) ? `, még ${mins(wait(uw.buildEnd))}` : ', elkészült, kattints rá'}.`, 'good'));
-    nodes.push(para(`Lelkeid: ${uw.souls.toLocaleString('hu')}${uw.limit ? ` / ${uw.limit.toLocaleString('hu')}` : ''}.`));
+    if (uw.building >= 0) nodes.push(para(`Épül: ${HELL[uw.building] ?? 'épület'}${wait(uw.buildEnd) ? `, még ${mins(wait(uw.buildEnd))}` : ', elkészült'}.`, 'good'));
     if (rows.length) {
-      nodes.push(tableOf(['Fejleszd ebben a sorrendben', 'Szint', 'Ár', 'Állapot'], rows.map(([name, lvl, price]) => {
+      nodes.push(tableOf(['Fejleszd sorban', 'Erre', 'Állapot'], rows.map(([name, lvl, price]) => {
         const [text, cls] = priceState(uw, price);
-        return el('tr', {}, el('td', { textContent: name }), el('td', { textContent: lvl }), el('td', { textContent: priceText(price) }), el('td', { className: cls, textContent: text }));
+        return el('tr', { title: priceText(price) }, el('td', { textContent: name }), el('td', { textContent: lvl }), el('td', { className: cls, textContent: text }));
       })));
     }
-    nodes.push(para('Az őrző a legerősebb egységed: ha nincs biztos célpontod, őt erősítsd. Az esély szimulációból jön, a lélek mennyisége közösségi mérés. A csalás szabályai a number13.de útmutatójából (2019), az építési sorrend a Zsiszkordról való.', 'dim'));
+    nodes.push(para(`Csak ${Math.round(LURE_SAFE * 100)}% fölött csalj: győzelemnél 1-gyel nő a jutalomszinted, vereségnél 5-tel csökken. Az esély szimuláció, a lélek közösségi mérés. Források: number13.de (2019), Zsiszkord.`, 'dim'));
     put('hell', ...nodes);
+    return undefined;
   }
 
-  /** Az állatok és az alvilág teendői a „Most ezt csináld” listába. */
+  /** Az állatok és az alvilág teendői. */
   function extraTodo(add) {
     if (me.level >= PET_LEVEL) {
       const plan = petPlan();
-      if (!plan) add('tip', 'Nyisd meg egyszer az állatokat, hogy ki tudjam számolni az élőhelyi harcok esélyét.');
+      if (!plan) add('tip', 'Nyisd meg az állatokat', 'Egyszer elég, utána számolok esélyt az élőhelyi harcokra.');
       else {
         const n = plan.next;
-        if (petsWait()) add('tip', `Az állatok élőhelyi harcait tartogasd a ${PET_WAIT}–94. szintig.`);
-        else if (n && n.chance >= 0.01) add(plan.ready ? 'now' : 'soon', `Állatok kazamatája${plan.ready ? '' : ` ${mins(wait(me.petAt))} múlva ingyen`}: ${n.name}, ${n.done + 1}. ellenfél. Küldd be: ${petName(n, n.best)}, esély ${pct(n.chance)}.`);
+        if (petsWait()) add('tip', `Állatharcot tartogasd a ${PET_WAIT}. szintig`, 'Ott jóval több XP-t adnak az élőhelyi harcok.');
+        else if (n && n.chance >= 0.01) add(plan.ready ? 'now' : 'soon', plan.ready ? `Állatharc: ${n.name}, ${n.best.pos + 1}. állat (${pct(n.chance)})` : `Állatharc ${mins(wait(me.petAt))} múlva`, `${n.name}, ${n.done + 1}. ellenfél. Küldd be: ${petName(n, n.best)}.`);
         const feed = plan.open.filter((r) => r.feed && r.fruits > 0 && r.feed.fed < feedsADay()).sort((a, b) => (a.feed.need - a.feed.lvl) - (b.feed.need - b.feed.lvl))[0];
-        if (feed) add('now', `Etetés: ${feed.name}, ${feedText(feed)}. Ezzel 50%-os lesz a következő ellenfél.`);
-        if (plan.pvp.length && plan.pvpReady && sameDay(me.petsSeen)) add('now', `Állatharc játékosok ellen: ma még ${plan.pvp.length} elemmel nem harcoltál (${plan.pvp.map((r) => r.name.toLowerCase()).join(', ')}). Győzelemért gyümölcs jár, vereségnél nem vesztesz semmit.`);
+        if (feed) add('now', `Etesd: ${feed.name}, ${feed.feed.pos + 1}. állat`, `${feedText(feed)}. Ezzel 50%-os lesz a következő ellenfél.`);
+        if (plan.pvp.length && plan.pvpReady && sameDay(me.petsSeen)) add('now', `Állatharc játékosokkal: még ${plan.pvp.length}`, `Hátravan: ${plan.pvp.map((r) => r.name.toLowerCase()).join(', ')}. Győzelemért gyümölcs jár.`);
       }
     }
     const uw = underworld();
     if (uw?.built && uw.lured < LURES) {
       const left = LURES - uw.lured;
       const { safe, look } = lurePlan(uw);
-      if (safe.length) add('now', `Alvilág: ma még ${left} csalás. Csald be: ${safe.slice(0, left).map((t) => `${t.p.n} (${t.p.l}. szint, ${pct(t.chance)})`).join(', ')}.`);
-      else add('now', `Alvilág: ma még ${left} csalás, de nincs biztos célpontod. ${look.length ? `Nézd meg a Dicsőségcsarnokban: ${look.slice(0, 3).map((t) => t.p.n).join(', ')}.` : `Keress ${uw.lureLevel || me.level}. szint körüli, alig felszerelt játékost.`}`);
-    } else if (!uw && me.level >= 200) add('tip', 'Nyisd meg egyszer az alvilágot, hogy megmondjam, kit érdemes becsalni.');
+      if (safe.length) add('now', `Csald be: ${safe[0].p.n} (${pct(safe[0].chance)})`, `Ma még ${left} csalás.${safe.length > 1 ? ` Utána: ${safe.slice(1, left).map((t) => `${t.p.n} (${pct(t.chance)})`).join(', ')}.` : ''}`);
+      else add('now', `Alvilág: keress célpontot (${left} csalás)`, look.length ? `Nézd meg a Dicsőségcsarnokban: ${look.slice(0, 3).map((t) => t.p.n).join(', ')}.` : `${uw.lureLevel || me.level}. szint körüli, alig felszerelt játékos kell.`);
+    } else if (!uw && me.level >= 200) add('tip', 'Nyisd meg az alvilágot', 'Egyszer elég, utána megmondom, kit érdemes becsalni.');
     if (uw?.built && uw.building < 0) {
       const b = hellBuilds(uw)[0];
-      if (b?.price && priceState(uw, b.price)[1] === 'good') add('now', `Alvilág: fejleszd ezt: ${b.name} ${b.from + 1}. szint, megvan rá a lelked és az aranyad.`);
+      if (b?.price && priceState(uw, b.price)[1] === 'good') add('now', `Alvilág: ${b.name} ${b.from + 1}.`, 'Megvan rá a lelked és az aranyad.');
     }
   }

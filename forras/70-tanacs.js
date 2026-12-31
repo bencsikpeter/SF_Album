@@ -133,9 +133,10 @@
   const ALBUM_BY_LEVEL = [[10, 25, 30], [15, 30, 35], [20, 35, 40], [25, 40, 45], [50, 50, 65], [105, 65, 65], [200, 70, 70], [300, 80, 80], [350, 90, 90], [580, 100, 100]];
   const albumExpected = () => ALBUM_BY_LEVEL.findLast(([from]) => me.level >= from);
   const albumCount = () => Math.max(me.bookCount ?? 0, owned.size);
+  /** Teendők sürgősség szerint: { kind: 'now' | 'soon' | 'tip', short: ez látszik mindig, text: az indoklás, kattintásra }. */
   function todo(targetList, dungeonList, plan) {
-    const out = []; // [sürgősség: 'now' | 'soon' | 'tip', szöveg]
-    const add = (kind, text) => out.push([kind, text]);
+    const out = [];
+    const add = (kind, short, text, first = false) => out.push({ kind, short, text, first });
     const lvl = me.level;
     const spend = spending(dungeonList, plan);
     const vipActive = spend.vip;
@@ -146,18 +147,16 @@
     const hold = pausing && !late;
 
     if (pausing) {
-      add('now', late
-        ? `Album: ${albumCount()}/${ALBUM_GOAL} tárgy. Közeleg az éjfél, ezért most költsd el a kalandvágyat, mert ami marad, elveszik.`
-        : `ÁLLJ MEG a küldetésekkel, és töltsd az albumot: ${albumCount()}/${ALBUM_GOAL} tárgy (kb. 25%). A küldetések utána több XP-t adnak. Este 10 körül akkor is kezdd el őket, ha nem lett meg a cél.`);
+      if (late) add('now', 'Költsd el a kalandvágyat éjfélig', 'Ami éjfélkor marad, elveszik.');
+      else add('now', `Ne küldetésezz: album ${albumCount()}/${ALBUM_GOAL}`, 'Előbb töltsd az albumot kb. 25%-ig, mert utána minden küldetés több XP-t ad. Este 10 körül akkor is kezdd el őket, ha nincs meg.');
     }
 
     if (me.mount && (!me.mount.kind || (me.mount.end && me.mount.end < serverNow()))) {
-      add('now', plan.starter === 'plan' && lvl <= 20
-        ? 'Nincs hátasod. A Starter Packban 4 hét legjobb hátas van: expedíció előtt vedd meg, mert megduplázza a jutalmat.'
-        : vipActive ? 'Nincs hátasod. A VIP alatt két ingyenes jár: vedd ki a legjobbat, mielőtt expedícióra mész.'
-          : `Nincs hátasod. A legjobb ${MOUNT_COST} gomba 14 napra, és duplázza az expedíciós jutalmat. ${(me.mush ?? 0) >= MOUNT_COST ? 'Neked most ez az első, amire gomba menjen.' : `Most ${me.mush ?? 0} gombád van, erre gyűjts.`}`);
+      const canBuy = vipActive || (plan.starter === 'plan' && lvl <= 20) || (me.mush ?? 0) >= MOUNT_COST;
+      add('now', canBuy ? 'Vedd ki a legjobb hátast' : `Gyűjts hátasra: ${me.mush ?? 0}/${MOUNT_COST} gomba`,
+        `Megduplázza az expedíciós jutalmat. ${plan.starter === 'plan' && lvl <= 20 ? 'A Starter Packban 4 hétre benne van.' : vipActive ? 'A VIP alatt két ingyenes jár.' : `${MOUNT_COST} gomba 14 napra.`}`);
     } else if (me.mount?.end && wait(me.mount.end) < 86400) {
-      add('soon', `A hátasod ${mins(wait(me.mount.end))} múlva lejár, hosszabbítsd meg.`);
+      add('soon', `Hátas lejár: ${mins(wait(me.mount.end))}`, 'Hosszabbítsd meg, mielőtt expedícióra mész.');
     }
 
     if (me.arenaXp !== undefined) {
@@ -165,64 +164,68 @@
       const ready = wait(me.arenaAt) === 0;
       const best = targetList.find((t) => t.chance >= 0.5);
       if (left > 0 && lvl >= 10 && !hold) {
-        add(ready ? 'now' : 'soon', `Aréna: ma még ${left} győzelem ad XP-t. ${ready ? 'Most támadhatsz.' : `Ingyen ${mins(wait(me.arenaAt))} múlva.`} XP csak az aréna három ellenfeléért jár.`);
+        const foe = arenaFoes().filter((f) => f.chance !== null).sort((a, b) => b.chance - a.chance)[0];
+        add(ready ? 'now' : 'soon', ready ? `Aréna: ${foe ? `${foe.p.n} (${pct(foe.chance)})` : `még ${left} győzelem`}` : `Aréna ${mins(wait(me.arenaAt))} múlva`,
+          `Ma még ${left} győzelem ad XP-t, és csak az aréna három ellenfele ellen.`);
       } else if (best && me.book) {
-        add(ready ? 'now' : 'soon', `Album: támadd meg ${best.p.n} játékost (${pct(best.chance)}, ${best.miss.length} új tárgy). ${ready ? 'Most ingyen megy.' : `Ingyen ${mins(wait(me.arenaAt))} múlva.`}`);
+        add(ready ? 'now' : 'soon', ready ? `Támadd meg: ${best.p.n} (${best.miss.length} új)` : `Album ${mins(wait(me.arenaAt))} múlva: ${best.p.n}`, `${pct(best.chance)} eséllyel nyersz, és ${best.miss.length} új tárgy kerül az albumodba.`);
       }
       if (!ready && best && me.book && best.value >= (hold ? 3 : spend.need) && me.mush > MOUNT_COST) {
-        add('tip', `Album gombáért: ${best.p.n} ellen kb. ${best.value.toFixed(1)} új tárgy várható 1 gombáért, ez most többet ér egy sörnél.`);
+        add('tip', `Gombáért is megéri: ${best.p.n}`, `Kb. ${best.value.toFixed(1).replace('.', ',')} új tárgy várható 1 gombáért, ez most többet ér egy sörnél.`);
       }
     }
-    if (lvl >= 10 && !me.book) add('now', 'A 10. szinten megkaptad az albumot. Nyisd meg egyszer, hogy lássam, mi van már benne.');
-    if (lvl < 10) add('tip', 'Most csak a 10. szintig menj, rövid expedíciókkal. 8 arénaharc az elején megéri. A 10. szinten megállsz, és az albumot töltöd.');
+    if (lvl >= 10 && !me.book) add('now', 'Nyisd meg az albumot', 'Egyszer elég. Addig minden tárgyat hiányzónak számolok.');
+    if (lvl < 10) add('tip', 'Menj a 10. szintig', 'Rövid expedíciókkal. A 10. szinten állj meg, és töltsd az albumot.');
 
     const d = dungeonList.find((x) => x.chance !== null);
     if (d && !hold) {
       const ready = wait(me.dungeonAt) === 0;
-      const where = `${d.name} ${d.floor}. szint, ${d.boss[0]} (${pct(d.chance)})`;
-      if (dungeonStop()) add('tip', `Kazamatastop: hosszú távon jobb, ha a ${STOP.to}. szintig félreteszed a kazamatákat. Az indoka az „Események” részben van.`);
-      else if (d.chance < 0.01) add('tip', `Kazamata: most mindegyik túl erős. A legközelebbi: ${where}. Előbb szint, felszerelés és statok.`);
-      else if (ready) add('now', `Kazamata: ${where}. ${d.chance >= 0.5 ? 'Az óránkénti ingyenes próbával vidd előre.' : 'Óránként egy próba ingyenes, úgyhogy kis esélynél is próbáld meg.'}`);
-      else add('soon', `Kazamata ${mins(wait(me.dungeonAt))} múlva ingyen: ${where}.`);
+      const where = `${d.floor}. szint, ${d.boss[0]}.`;
+      if (dungeonStop()) add('tip', `Kazamatát ne üss a ${STOP.to}. szintig`, 'Kazamatastop: hosszú távon így több XP-t hoznak a napi expedíciók.');
+      else if (d.chance < 0.01) add('tip', 'Kazamata: mind túl erős', `A legközelebbi: ${d.name}, ${where} Előbb szint és felszerelés.`);
+      else add(ready ? 'now' : 'soon', ready ? `Kazamata ${pct(d.chance)}: ${d.name}` : `Kazamata ${mins(wait(me.dungeonAt))} múlva`, `${d.name}, ${where} Óránként egy próba ingyenes, ezért kis esélynél is megéri.`);
     }
     teamTodo(add, d);
 
     const roads = expRunning() ? freshAdvice() : null;
-    if (roads) add('now', `Expedíció: ${roads[0].pos}. lehetőség (${thingName(roads[0].id)}).`);
+    if (roads) add('now', `Válaszd: ${roads[0].pos}. ${thingName(roads[0].id)}`, `Várható végső hősiesség: ${Math.round(roads[0].hero)}. A cél 40.`, true);
     const offer = rankOffers()[0];
     if (hold) {
       // a szünet alatt nem küldjük a fogadóba
     } else if (me.thirst > 0 && !roads) {
-      add('now', `Fogadó: ${me.thirst} kalandvágyad maradt. ${lvl >= 490 ? 'Menj expedícióra, és aranyra játssz: kevés találkozásos feladat, kulcsok, két láda.' : 'Menj expedícióra, és célozz 40 hősiességre.'}${offer && !expRunning() ? ` Ezt indítsd: ${offer.pos}. ${targetName(offer.target)}.` : ''} Közben arénázhatsz és kazamatázhatsz is.`);
+      add('now', offer && !expRunning() ? `Expedíció: ${offer.pos}. ${targetName(offer.target)}` : `Fogadó: ${me.thirst} kalandvágy maradt`,
+        `${me.thirst} kalandvágyad van. ${expMode() === 'gold' ? 'Aranyra játssz: két kulcs, két láda.' : 'Célozz 40 hősiességre.'}`);
     } else if (me.beerMax && me.beers < me.beerMax) {
       const left = me.beerMax - me.beers;
-      if (vipActive) add('now', `Igyál sört: a VIP miatt ingyen van, ma még ${left} db (+${left * 20} kalandvágy).`);
-      else if (spend.beers > 0) add('now', `Ma még ${spend.beers} sört érdemes innod. 1 sör = a mostani szinted ${share(spend.beer)} része, és így a gombád 28 napig kitart.`);
-      else add('tip', `Ma már ne vegyél sört: ${me.mush ?? 0} gombából napi ${spend.sustainable} fér bele. Éjfélkor újra lesz 100 kalandvágyad.`);
+      if (vipActive) add('now', `Igyál meg ${left} ingyen sört`, `A VIP miatt ingyen van, összesen +${left * 20} kalandvágy.`);
+      else if (spend.beers > 0) add('now', `Igyál ${spend.beers} sört`, `1 sör a szinted ${share(spend.beer)} része, és így a gombád 28 napig kitart.`);
+      else add('tip', 'Ma már ne vegyél sört', `${me.mush ?? 0} gombából napi ${spend.sustainable} fér bele.`);
     } else if (me.beerMax) {
-      add('tip', 'Kalandvágy és sör is elfogyott. Lefekvés előtt állj be a városőrségbe (max. 10 óra) aranyért.');
+      add('tip', 'Éjszakára: városőrség', 'Elfogyott a kalandvágy és a sör is. 10 óra őrködés aranyat hoz.');
     }
 
     if (plan.starter === 'plan') {
-      if (lvl > 20) add('tip', 'A Starter Pack csak a 20. szintig vehető meg, erről már lecsúsztál. Állítsd át a tervben.');
-      else if (lvl >= 17) add('now', 'A Starter Pack csak a 20. szintig (azzal bezárólag) vehető meg. Ne csússz le róla!');
+      if (lvl > 20) add('tip', 'Starter Pack: már nem vehető', 'Csak a 20. szintig lehetett. Állítsd át a „Csomagok” kártyán.');
+      else if (lvl >= 17) add('now', 'Vedd meg a Starter Packot', 'Csak a 20. szintig kapható.');
     }
     if (plan.fortress === 'plan') {
-      if (lvl > 100) add('tip', 'A Fortress Pack csak a 100. szintig vehető meg. Állítsd át a tervben.');
-      else if (lvl >= 90) add('now', 'A Fortress Pack csak a 100. szintig vehető meg. Most vedd meg!');
-      else if (lvl >= 25) add('now', `${me.fort?.[0] ? 'Áll az erődöd: v' : 'Építsd meg az erőd 1. szintjét, aztán v'}edd meg a Fortress Packot. A nyersanyag és az ingyen szint most viszi előre a legjobban a karaktert.`);
+      if (lvl > 100) add('tip', 'Fortress Pack: már nem vehető', 'Csak a 100. szintig lehetett. Állítsd át a „Csomagok” kártyán.');
+      else if (lvl >= 25) add('now', me.fort?.[0] ? 'Vedd meg a Fortress Packot' : 'Építs erődöt, utána Fortress Pack', `Csak a 100. szintig kapható. ${lvl >= 90 ? 'Ne csússz le róla!' : 'A nyersanyag most viszi előre a legjobban a karaktert.'}`);
     }
     const gear = gearAdvice().find((r) => verdict(r)[1] === 'good');
-    if (gear) add('now', `Tárgycsere: ${SLOT_NAMES[gear.slot].toLowerCase()} (${gear.where.toLowerCase()}${gear.gold ? `, ${gear.gold} arany` : ''}), kb. +${Math.round(gear.gain * 100)}% harci erő.`);
+    if (gear) add('now', `${gear.gold ? 'Vedd meg' : 'Vedd fel'}: ${SLOT_NAMES[gear.slot].toLowerCase()} (+${Math.round(gear.gain * 100)}%)`, `${gear.where}${gear.gold ? `, ${gear.gold.toLocaleString('hu')} arany` : ''}: ${itemText(gear.item)}.`);
     const money = goldPlan(dungeonList);
     const buys = money?.rows.filter((r) => r.points > 0).map((r) => `+${r.points} ${r.name.toLowerCase()}`);
-    if (buys?.length && money.gain >= 0.005) add('now', `Arany: ${buys.join(', ')}. Ez kb. +${share(money.gain)} harci erő${money.item ? ' az ajánlott bolti tárggyal együtt' : ''}.`);
+    if (buys?.length && money.gain >= 0.005) add('now', `Arany: ${buys.join(', ')}`, `Kb. +${share(money.gain)} harci erő${money.item ? ', az ajánlott bolti tárggyal együtt' : ''}.`);
     const fort = lvl >= 25 ? fortressAdvice() : null;
-    if (fort?.busy) add(fort.busy.left ? 'tip' : 'now', `Erőd: ${fort.busy.name} ${fort.busy.left ? `${mins(fort.busy.left)} múlva kész. Ne siettesd gombával.` : 'elkészült, kattints rá.'}`);
-    else if (fort?.next[0]) add(fort.next[0].lack.length ? 'soon' : 'now', `Erőd: ${fort.next[0].name} ${fort.next[0].from + 1}. szint${fort.next[0].lack.length ? `, még hiányzik ${fort.next[0].lack.join(', ')}` : ', van rá nyersanyagod'}.`);
+    if (fort?.busy) add(fort.busy.left ? 'tip' : 'now', fort.busy.left ? `Erőd: ${mins(fort.busy.left)} múlva kész` : 'Erőd: elkészült az épület', `${fort.busy.name}.${fort.busy.left ? ' Gombával ne siettesd.' : ''}`);
+    else if (fort?.next[0]) {
+      const n = fort.next[0];
+      add(n.lack.length ? 'soon' : 'now', `${n.lack.length ? 'Erődre gyűjts' : 'Építsd'}: ${n.name} ${n.from + 1}.`, n.lack.length ? `Még hiányzik ${n.lack.join(', ')}.` : 'Megvan rá a nyersanyagod.');
+    }
     extraTodo(add);
     const order = { now: 0, soon: 1, tip: 2 };
-    return out.sort((a, b) => order[a[0]] - order[b[0]]);
+    return out.sort((a, b) => order[a.kind] - order[b.kind] || b.first - a.first);
   }
 
   // ---------- Útmutató szintenként ----------

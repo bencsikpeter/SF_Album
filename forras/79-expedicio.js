@@ -184,36 +184,35 @@
     return { hero, chests: s.chests };
   }
 
-  /** A mostani tisztás választásai, legjobb elöl. */
-  function expChoices(x, runs = 1500) {
+  /** A mostani tisztás egyik választása. */
+  function expChoice(x, i, runs = 1500) {
+    const [id, shown] = x.roads[i];
     const left = Math.max(1, 11 - x.floor);
     const gold = expMode() === 'gold';
-    return x.roads.map(([id, shown], i) => {
-      let hero = 0;
-      let stars = 0;
-      let three = 0;
-      let chests = 0;
-      const next = expStep(x.sim, id, shown, x.target);
-      for (let k = 0; k < runs; k++) {
-        const end = expPlay(next, x.target, left - 1, gold);
-        hero += end.hero;
-        stars += expStars(end.hero);
-        three += end.hero >= 40 ? 1 : 0;
-        chests += Math.min(2, end.chests);
-      }
-      return { id, pos: i + 1, shown, hero: hero / runs, three: three / runs, chests: chests / runs, value: stars / runs + hero / runs / 1000 + (gold ? chests / runs : 0) };
-    }).sort((a, b) => b.value - a.value);
+    let hero = 0;
+    let stars = 0;
+    let three = 0;
+    let chests = 0;
+    const next = expStep(x.sim, id, shown, x.target);
+    for (let k = 0; k < runs; k++) {
+      const end = expPlay(next, x.target, left - 1, gold);
+      hero += end.hero;
+      stars += expStars(end.hero);
+      three += end.hero >= 40 ? 1 : 0;
+      chests += Math.min(2, end.chests);
+    }
+    return { id, pos: i + 1, shown, hero: hero / runs, three: three / runs, chests: chests / runs, value: stars / runs + hero / runs / 1000 + (gold ? chests / runs : 0) };
   }
   const expRunning = () => me.exp?.roads?.length > 0 && (me.exp.stage === 1 || me.exp.stage === 4) && me.exp.floor <= 10;
-  function expAdvice() {
+  /** A választások, legjobb elöl; null, amíg nincs mind kész. Egyenként számoljuk, hogy a játék ne akadjon meg. */
+  function freshAdvice() {
     if (!expRunning()) return null;
     const x = JSON.parse(JSON.stringify(me.exp));
-    return later('exp', JSON.stringify([x.sim, x.roads, x.floor, x.target, expMode()]), () => ({ of: JSON.stringify(x.roads), rows: expChoices(x) }));
+    const of = JSON.stringify(x.roads); // az előző tisztás tanácsát ne mutassuk
+    const sig = JSON.stringify([x.sim, x.roads, x.floor, x.target, expMode()]);
+    const parts = x.roads.map((_, i) => later(`exp${i}`, sig, () => ({ of, row: expChoice(x, i) })));
+    return parts.every((p) => p?.of === of) ? parts.map((p) => p.row).sort((a, b) => b.value - a.value) : null;
   }
-  const freshAdvice = () => {
-    const a = expAdvice();
-    return a && a.of === JSON.stringify(me.exp.roads) ? a.rows : null; // előző tisztás tanácsát ne mutassuk
-  };
 
   /** A felkínált expedíciók sorrendben: besorolás, azonosnál a rövidebb. */
   function rankOffers() {
@@ -225,29 +224,20 @@
   function renderExpedition(put) {
     const nodes = [];
     const gold = expMode() === 'gold';
-    if (expRunning()) {
-      const rows = freshAdvice();
-      nodes.push(el('b', { textContent: `Most: ${Math.min(10, me.exp.floor)}. tisztás, ${me.exp.hero} hősiesség. Feladat: ${targetName(me.exp.target)}` }));
-      if (!rows) nodes.push(para('Számolom a választásokat…'));
-      else {
-        nodes.push(para(`Válaszd ezt: ${rows[0].pos}. lehetőség, ${thingName(rows[0].id)}.`, 'good'),
-          tableOf(['Választás', 'Várható végső hősiesség', '3 csillag esélye', ...(gold ? ['Láda'] : [])], rows.map((r, i) => el('tr', {}, el('td', { className: i ? '' : 'good', textContent: `${r.pos}. ${thingName(r.id)}` }),
-            el('td', { textContent: Math.round(r.hero) }), el('td', { textContent: pct(r.three) }), ...(gold ? [el('td', { textContent: r.chests.toFixed(1).replace('.', ',') })] : [])))),
-          para('Az értékek a hivatalos súgóból valók. Azt nem tudom, mi jön a következő tisztásokon, ezért az esély csak becslés, a sorrend a lényeg.', 'dim'));
-      }
-    }
+    const rows = freshAdvice();
     const offers = rankOffers();
-    if (offers.length && !expRunning()) {
-      nodes.push(para(`Ezt indítsd: ${offers[0].pos}. ${targetName(offers[0].target)} (${offers[0].thirst} kalandvágy).`, 'good'),
-        tableOf(['Felkínált expedíció', 'Besorolás', 'Kalandvágy'], offers.map((o, i) => el('tr', {}, el('td', { className: i ? '' : 'good', textContent: `${o.pos}. ${targetName(o.target)}${o.special === 1 ? ' + állattojás' : o.special === 2 ? ' + napi feladat' : ''}` }),
-          el('td', { textContent: o.tier }), el('td', { textContent: o.thirst })))));
-    }
-    if (!nodes.length) nodes.push(para('Nyisd meg a fogadót: itt mutatom, melyik expedíciót indítsd, és tisztásonként melyiket válaszd.'));
+    if (rows) {
+      nodes.push(para(`${Math.min(10, me.exp.floor)}. tisztás, ${me.exp.hero} hősiesség. Feladat: ${targetName(me.exp.target)}.`),
+        tableOf(['Választás', 'Végső hősiesség', '3 csillag', ...(gold ? ['Láda'] : [])], rows.map((r, i) => el('tr', {}, el('td', { className: i ? '' : 'good', textContent: `${r.pos}. ${thingName(r.id)}` }),
+          el('td', { textContent: Math.round(r.hero) }), el('td', { textContent: pct(r.three) }), ...(gold ? [el('td', { textContent: r.chests.toFixed(1).replace('.', ',') })] : [])))));
+    } else if (offers.length && !expRunning()) {
+      nodes.push(tableOf(['Expedíció', 'Besorolás', 'Kalandvágy'], offers.map((o, i) => el('tr', {}, el('td', { className: i ? '' : 'good', textContent: `${o.pos}. ${targetName(o.target)}${o.special === 1 ? ' + állattojás' : o.special === 2 ? ' + napi feladat' : ''}` }),
+        el('td', { textContent: o.tier }), el('td', { textContent: o.thirst })))));
+    } else nodes.push(para(expRunning() ? 'Számolom a választásokat…' : 'Nyisd meg a fogadót a játékban.'));
     const tier = EXP_TIER[gold ? 'gold' : 'xp'];
-    nodes.push(el('details', { }, el('summary', { textContent: gold ? 'Ranglista aranyra' : 'Ranglista XP-re' }),
-      items([...'SABCD'].map((t) => `${t}: ${Object.keys(tier).filter((n) => tier[n] === t).map((n) => EXP_CHAINS[n].name).join(', ')}`)),
-      para('Forrás: Zsiszkord, SF Coaching (2026). Azonos besorolásnál a rövidebb expedíció jobb, mert egy balszerencsés kör kevesebbe kerül. A jutalom egy kalandvágyra vetítve ugyanannyi.', 'dim')));
-    nodes.push(para(gold ? 'Aranyra játszol: előbb két kulcs és két láda, utána hősiesség.' : 'XP-re játszol: kulcsot és ládát csak 40 hősiesség után vegyél fel.'));
+    nodes.push(tips([gold ? 'Aranyra játszol: előbb két kulcs és két láda, utána hősiesség.' : 'XP-re játszol: kulcsot és ládát csak 40 hősiesség után vegyél fel.',
+      ...[...'SABCD'].map((t) => `${t}: ${Object.keys(tier).filter((n) => tier[n] === t).map((n) => EXP_CHAINS[n].name).join(', ')}`)]),
+    para('A következő tisztások nem láthatók előre, ezért az értékek becslések; a sorrend a lényeg. Besorolás: Zsiszkord, SF Coaching (2026).', 'dim'));
     put('exped', ...nodes);
   }
 
