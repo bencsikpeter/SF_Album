@@ -48,18 +48,6 @@
       const [n] = f.next;
       return n ? [`${n.name} ${n.from + 1}. szint${n.lack.length ? ` (kell még ${n.lack[0]})` : ''}`, n.lack.length ? 'mid' : 'good'] : ['Minden kész', 'dim'];
     },
-    target(o) {
-      const best = o.all.find((t) => t.chance >= 0.5);
-      return best ? [`${best.p.n}: ${best.miss.length} új (${pct(best.chance)})`, 'good'] : ['Nézz meg pár játékost', 'dim'];
-    },
-    roster() {
-      restoreRoster();
-      if (rosterMsg[0]) return rosterMsg;
-      if (roster?.host !== host) return ['Nincs letöltve', 'dim'];
-      const [best] = rosterTargets();
-      return best ? [`Nézd meg: ${best.p.n} (${best.miss.length} új)`, 'good'] : ['Nincs új célpont', 'dim'];
-    },
-    auto: () => (auto.on || auto.pending ? [autoStatus(), 'good'] : ['Kikapcsolva', 'dim']),
     dungeon(o) {
       if (!o.dungeonList.length) return ASK('kazamaták');
       if (dungeonStop()) return [`Tartogasd a ${STOP.to}. szintig`, 'mid'];
@@ -85,6 +73,7 @@
     hell() {
       const uw = underworld();
       if (!uw?.built) return me.level < 125 ? null : uw ? ['Még nincs alvilágod', 'dim'] : ASK('alvilág');
+      restoreRoster(); // a listából is ajánlunk célpontot
       if (uw.lured >= LURES) return ['Mára kész', 'dim'];
       const [safe] = lurePlan(uw).safe;
       return safe ? [`Csald be: ${safe.p.n} (${pct(safe.chance)})`, 'good'] : ['Nincs biztos célpont', 'mid'];
@@ -114,7 +103,6 @@
   // [csoport, [[azonosító, cím], …]]; az utolsó csoport alapból csukva van.
   const CARDS = [
     ['Ma', [['exped', 'Expedíció'], ['event', 'Esemény'], ['spend', 'Gomba'], ['stat', 'Arany'], ['gear', 'Bolt és hátizsák'], ['daily', 'Napi rutin'], ['start', 'Szerverkezdés']]],
-    ['Album', [['target', 'Kit támadj'], ['roster', 'Szerverlista'], ['auto', 'Automata támadás (teszt)']]],
     ['Harcok', [['dungeon', 'Kazamaták'], ['team', 'Torony, árnyék, Forgószél'], ['pets', 'Állatok'], ['hell', 'Alvilág']]],
     ['Fejlesztés', [['upgrade', 'Leggyengébb tárgyad'], ['fort', 'Erőd']]],
     ['Ritkán kell', [['guide', 'Hol tartasz'], ['plan', 'Gombaterv'], ['setup', 'Csomagok'], ['vip', 'VIP'], ['cls', 'Kaszt új szerverre']]],

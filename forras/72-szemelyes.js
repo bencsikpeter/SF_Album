@@ -111,7 +111,7 @@
       rerolls = Math.max(1, Math.min(5, Math.round(worst.gain * 10), Math.floor(mush * 0.02)));
       if (mush < 1 || (wantMount && mush < MOUNT_COST + rerolls)) rerolls = 0;
       const target = dungeonList.find((d) => d.enemy && d.chance > 0.001 && d.chance < 0.95);
-      if (target) after = ` Ezzel ${target.boss[0]} ellen kb. ${pct(target.chance)} → ${pct(winChance(withItem(worst.slot, worst.ideal), target.enemy, 1500))}.`;
+      if (target) after = ` Ezzel ${target.boss[0]} ellen kb. ${pct(target.chance)} → ${pct(later('csere', [mySig, worst.slot, worst.ideal, target.id, target.floor].join('|'), () => winChance(withItem(worst.slot, worst.ideal), target.enemy, 800)))}.`;
     }
     const shop = worst && [4, 6, 7].includes(worst.slot) ? 'varázsbolt' : 'fegyverbolt';
     rows.push({
@@ -144,7 +144,7 @@
     if (!myFighter || !me.gold || !me.raw.save) return null;
     const target = dungeonList.find((d) => d.enemy && d.chance > 0.001 && d.chance < 0.98);
     const key = [mySig, me.raw.save, me.gold, me.raw.equip, me.shopW, me.shopM, target?.id, target?.floor].join('|');
-    if (goldCache.key === key) return goldCache.value;
+    if (goldCache.key === key) return goldChances(goldCache);
     const save = me.raw.save.split('/').map(num);
     const main = CLASSES[myFighter.cls].main;
     const stats = [main, 3, 4];
@@ -192,10 +192,15 @@
     const value = {
       item, left: Math.floor(gold), gain: power(f, rival) / base - 1,
       rows: stats.map((i) => ({ name: ATTR_NAMES[i], points: points[i], price: statCost(save[40 + i] || save[30 + i]) })),
-      target, before: target ? winChance(myFighter, target.enemy, 2000) : null, after: target ? winChance({ ...f, hp: Math.ceil(f.hp) }, target.enemy, 2000) : null,
+      target,
     };
-    goldCache = { key, value };
-    return value;
+    goldCache = { key, value, now: myFighter, then: { ...f, hp: Math.ceil(f.hp) } };
+    return goldChances(goldCache);
+  }
+  /** Az esély a vásárlás előtt és után; a háttérben készül, addig „…” látszik. */
+  function goldChances({ key, value, now, then }) {
+    const chance = (name, f) => (value.target ? later(name, key, () => winChance(f, value.target.enemy, 800)) : null);
+    return { ...value, before: chance('arany1', now), after: chance('arany2', then) };
   }
 
   /** Hány gombát ér egy tárgy: a javulás és az számít, mennyi ideig hordod. */

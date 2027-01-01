@@ -1,5 +1,5 @@
   // ---------- Esélyek ----------
-  // A számolás apró adagokban fut, hogy a játék ne akadjon.
+  // A számolás apró adagokban, a játék szüneteiben fut, kattintás után pedig fél másodpercig áll, hogy semmi se akadjon.
   const chances = new Map(); // kulcs -> { sig, v }
   let queue = [];
   let working = false;
@@ -7,11 +7,12 @@
     return myFighter && enemy ? later(key, `${mySig}|${stamp}`, () => winChance(myFighter, enemy)) : null;
   }
   /** Egy számítás eredménye; ha még nincs meg, a háttérben készül el, és addig a régi (vagy null) jön vissza. */
-  function later(key, sig, run) {
+  function later(key, sig, run, urgent = false) {
     const known = chances.get(key);
     if (known?.sig === sig) return known.v;
     const waiting = queue.find((q) => q.key === key);
     if (waiting) Object.assign(waiting, { sig, run });
+    else if (urgent) queue.unshift({ key, sig, run, urgent }); // amire épp vársz, az kerül előre
     else queue.push({ key, sig, run });
     if (!working) {
       working = true;
@@ -19,19 +20,31 @@
     }
     return known?.v ?? null;
   }
+  let drawnAt = 0;
   function work() {
-    const until = performance.now() + 8;
+    const hurry = Boolean(queue[0]?.urgent); // erre épp vársz: hosszabb adagokban, szünet nélkül
+    if (performance.now() - lastTouch < (hurry ? 100 : 500)) {
+      setTimeout(work, hurry ? 30 : 150);
+      return;
+    }
+    const until = performance.now() + (hurry ? 12 : 4);
     while (queue.length && performance.now() < until) {
-      const { key, sig, run } = queue.shift();
+      const { key, sig, run, urgent } = queue.shift();
       try {
         chances.set(key, { sig, v: run() });
       } catch (e) {
         console.warn('[SF Album] nem sikerült kiszámolni:', key, e);
         chances.set(key, { sig, v: null });
       }
+      // A sürgős eredmény azonnal látszik, a többi 2 másodpercenként frissül.
+      if ((urgent && !queue[0]?.urgent) || performance.now() - drawnAt > 2000) {
+        drawnAt = performance.now();
+        scheduleRender(urgent ? 100 : undefined);
+      }
     }
     if (queue.length) {
-      setTimeout(work, 15);
+      if (queue[0].urgent) setTimeout(work, 0);
+      else setTimeout(() => whenIdle(work, 100), 8);
     } else {
       working = false;
       scheduleRender();

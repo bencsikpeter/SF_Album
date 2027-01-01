@@ -1676,7 +1676,7 @@
     }
   };
 
-  const ui = Object.assign({ x: 12, y: 12, open: true, chance: 0, level: 0, listLevel: 0, autoChance: 80, autoNew: 1, autoMax: 10, album: false, cards: {} }, load('ui', {}));
+  const ui = Object.assign({ x: 12, y: 12, open: true, listLevel: 0, autoChance: 80, autoNew: 1, autoMax: 10, autoMush: 0, autoMushNew: 3, cards: {} }, load('ui', {}));
   let host = null;
   // { name, level, book (nyers) | null, extra: [pozíciók], raw: {save, equip, potions}, ... élő értékek }
   let me = null;
@@ -1876,6 +1876,40 @@
     }
   }
 
+  // ---------- Gyorsaság ----------
+  // A te kattintásod az első: amíg a játék kérése fut, vagy épp kattintgatsz, a segéd nem küld semmit, és nem számol a fő szálon.
+  let lastTouch = -1e9; // mikor nyúltál utoljára a játékhoz (performance.now)
+  let gameBusy = 0; // ennyi kérésre vár most a játék
+  for (const type of ['pointerdown', 'keydown', 'wheel']) window.addEventListener(type, (e) => { if (e.isTrusted) lastTouch = performance.now(); }, { capture: true, passive: true });
+  /** Akkor futtatja, amikor a játéknak nincs dolga, de legfeljebb ennyi ezredmásodperc múlva. */
+  const whenIdle = (fn, timeout) => (window.requestIdleCallback ? window.requestIdleCallback(fn, { timeout }) : setTimeout(fn, 0));
+  /**
+   * Megvárja, amíg nem játszol: nincs futó kérés, és ennyi ideje nem nyúltál a játékhoz. A szerver egyszerre csak egy kérést szolgál ki,
+   * ezért amit a segéd közben küld, az a te kattintásodat tartaná fel.
+   */
+  async function gameQuiet(idle, atMost = Infinity) {
+    const until = performance.now() + atMost;
+    while ((gameBusy || performance.now() - lastTouch < idle) && performance.now() < until && autoLive()) {
+      auto.waiting = true;
+      await new Promise((r) => { setTimeout(r, 250); });
+    }
+    auto.waiting = false;
+  }
+
+  // A böngésző minden kérés elé egy külön előkérést (CORS preflight) küldene, mert a játék saját pg- fejléceket használ: így minden
+  // kattintás két kör a szerverig. Az asztali programban ezeket a fejléceket a program teszi rá a kérésre, így elég egy kör.
+  const desktop = window.sfAsztali; // böngészőben nincs ilyen, ott minden marad a régiben
+  const isPg = (name) => /^pg-/i.test(name);
+  /** A pg- fejléceket átadja a programnak; igaz, ha átvette, és a kérésből ki lehet hagyni őket. */
+  function handOver(url, headers) {
+    if (!desktop || !headers.length || !headers.every(([name]) => isPg(name))) return false;
+    try {
+      return desktop.fejlec(url, headers) === true;
+    } catch {
+      return false;
+    }
+  }
+
   // ---------- Hálózati figyelés ----------
   const GAME_URL = /^https:\/\/[^/]+\.sfgame\.[a-z]+\/(cmd|req)\.php/i;
   const safeHandle = (url, text) => {
@@ -1889,7 +1923,10 @@
   // A játék legutóbbi kérésének formája (cím, fejlécek). Csak az automata támadás használja, és csak a memóriában él.
   let gameRequest = null; // { url, headers: [[név, érték]], credentials }
   let oddRequest = ''; // ha a játék nem az ismert formában kérdez, itt látszik, hogyan
-  const gameFetch = window.fetch.bind(window);
+  const plainFetch = window.fetch.bind(window);
+  const gameFetch = (url, init) => (handOver(url, init.headers) ? plainFetch(url, { ...init, headers: [] }) : plainFetch(url, init));
+  /** A játék válaszát csak akkor dolgozzuk fel, amikor ő már végzett vele. */
+  const handleLater = (url, text) => whenIdle(() => safeHandle(url, text), 150);
   function noteRequest(url, method, headers, credentials) {
     const req = new URL(url).searchParams.get('req') ?? '';
     // A bejelentkezés még a régi azonosítóval megy ki, abból nem lehet mintát venni.
@@ -1918,16 +1955,30 @@
 
   window.fetch = new Proxy(window.fetch, {
     async apply(target, self, args) {
+      let ours = false;
+      let asset = null;
       try {
         const [input, init = {}] = args;
-        noteRequest(new URL(input?.url ?? input, location.href).href, init.method ?? input?.method ?? 'GET',
-          [...new Headers(init.headers ?? input?.headers)], init.credentials ?? input?.credentials ?? 'same-origin');
+        const url = new URL(input?.url ?? input, location.href).href;
+        asset = ASSET.exec(url);
+        if (GAME_URL.test(url)) {
+          ours = true;
+          const method = init.method ?? input?.method ?? 'GET';
+          const headers = [...new Headers(init.headers ?? input?.headers)];
+          noteRequest(url, method, headers, init.credentials ?? input?.credentials ?? 'same-origin');
+          if (method.toUpperCase() === 'GET' && handOver(url, headers)) args = [input?.url ? new Request(input, { headers: [] }) : input, { ...init, headers: [] }];
+        }
       } catch { /* a játékot semmi esetre se zavarjuk */ }
-      const response = await target.apply(self, args);
-      if (GAME_URL.test(response.url)) {
-        response.clone().text().then((t) => safeHandle(response.url, t), () => {});
+      if (asset) return assetFetch((a) => target.apply(self, a), args, asset.input, asset);
+      if (!ours) return target.apply(self, args);
+      gameBusy++;
+      try {
+        const response = await target.apply(self, args);
+        response.clone().text().then((t) => handleLater(response.url, t), () => {});
+        return response;
+      } finally {
+        gameBusy--;
       }
-      return response;
     },
   });
 
@@ -1935,14 +1986,18 @@
   XMLHttpRequest.prototype.open = function (method, url, ...rest) {
     const full = new URL(url, location.href).href;
     this.sfAlbumHeaders = null;
+    this.sfAlbumUrl = '';
     if (GAME_URL.test(full)) {
       const headers = this.sfAlbumHeaders = [];
       this.addEventListener('loadstart', () => noteRequest(full, method, headers, this.withCredentials ? 'include' : 'same-origin'), { once: true });
+      this.sfAlbumUrl = method.toUpperCase() === 'GET' ? full : '';
+      this.addEventListener('loadstart', () => { gameBusy++; }, { once: true });
+      this.addEventListener('loadend', () => { gameBusy--; }, { once: true });
       this.addEventListener('load', () => {
         try {
           const r = this.response;
           const text = typeof r === 'string' ? r : r instanceof ArrayBuffer ? new TextDecoder().decode(r) : null;
-          if (text) safeHandle(full, text);
+          if (text) handleLater(full, text);
         } catch { /* a játékot semmi esetre se zavarjuk */ }
       }, { once: true });
     }
@@ -1951,11 +2006,214 @@
   const xhrHeader = XMLHttpRequest.prototype.setRequestHeader;
   XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
     this.sfAlbumHeaders?.push([name, value]);
+    if (desktop && this.sfAlbumUrl && isPg(name)) return undefined; // a send() dönti el, ki teszi rá
     return xhrHeader.call(this, name, value);
   };
+  const xhrSend = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.send = function (...args) {
+    if (desktop && this.sfAlbumUrl && this.sfAlbumHeaders) {
+      const pg = this.sfAlbumHeaders.filter(([name]) => isPg(name));
+      if (pg.length && !handOver(this.sfAlbumUrl, pg)) for (const [name, value] of pg) xhrHeader.call(this, name, value);
+    }
+    return xhrSend.apply(this, args);
+  };
+
+  // ---------- A játék képei ----------
+  // A játék egy képernyő képeit csak akkor tölti le, amikor először odamész, és tíz perc múlva mindet újra lekérdezi. Emiatt várat magára
+  // például a kazamata. A cím tartalmazza a fájl ellenőrző összegét, tehát ami egyszer megjött, az sosem avul el: nem kérdezünk rá újra.
+  // Az asztali program ezen felül előre le is tölti a képeket (egyszer, játékfrissítés után újra), ezért utána minden képernyő a lemezről nyílik.
+  const ASSET = /^(https:\/\/cdn\.sfgame\.net\/[^?]+\/WebGL\/)([^?]+)\?(h=[0-9a-f]{32}|t)/i;
+  const assets = { busy: 0, at: -1e9, base: '', left: 0, total: 0 };
+  const ASSET_VOICE = /^sounds\/voice\/(\w+)\//; // a beszédhang öt nyelven van meg, csak az kell, amelyiket a játék kéri
+  const assetNeeded = (name, voice) => !/_sd(\/|$|-)/.test(name) && (ASSET_VOICE.exec(name)?.[1] ?? voice) === voice; // _sd: kis felbontás
+  // Ebben a sorrendben töltjük: kazamaták, a többi képernyő, szörnyek és hangok, végül a ritkán kellő képek.
+  const ASSET_ORDER = [/^(dungeon|tower|elemental|dot\/|locations\/(portal|tower|dot))/, /^(?!monsters|sounds\/|achievements\/|worldboss\/|mushroomdealer\/|portraits\/special|items\/legendaries)/, /^(monsters|sounds\/)/, /./];
+  const assetRank = (name) => ASSET_ORDER.findIndex((r) => r.test(name));
+
+  /** LZ4 kicsomagolás (a Unity így tömöríti a képlistát). */
+  function unpackLz4(src, size) {
+    const out = new Uint8Array(size);
+    let i = 0;
+    let o = 0;
+    const more = (n) => {
+      if (n !== 15) return n;
+      let c;
+      do {
+        c = src[i++];
+        n += c;
+      } while (c === 255);
+      return n;
+    };
+    while (i < src.length) {
+      const token = src[i++];
+      const plain = more(token >> 4);
+      out.set(src.subarray(i, i + plain), o);
+      i += plain;
+      o += plain;
+      if (i >= src.length) break;
+      const from = o - (src[i] | (src[i + 1] << 8));
+      i += 2;
+      const copy = more(token & 15) + 4;
+      if (from < 0 || from >= o) throw new Error('hibás tömörítés');
+      for (let k = 0; k < copy; k++) out[o++] = out[from + k];
+    }
+    if (o !== size) throw new Error('hibás méret');
+    return out;
+  }
+
+  /** A játék képlistája (Unity AssetBundleManifest): [név, ellenőrző összeg] párok. */
+  function readAssetList(bytes) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const latin = new TextDecoder('latin1');
+    const unpack = (src, size, kind) => {
+      if (kind === 0) return src;
+      if (kind === 2 || kind === 3) return unpackLz4(src, size);
+      throw new Error(`ismeretlen tömörítés (${kind})`);
+    };
+    let at = 0;
+    const text = () => {
+      const end = bytes.indexOf(0, at);
+      const s = latin.decode(bytes.subarray(at, end));
+      at = end + 1;
+      return s;
+    };
+    if (text() !== 'UnityFS') throw new Error('ismeretlen formátum');
+    at += 4;
+    text();
+    text();
+    at += 8;
+    const [packed, plain, flags] = [view.getUint32(at), view.getUint32(at + 4), view.getUint32(at + 8)];
+    if (flags & 0x80) throw new Error('ismeretlen elrendezés');
+    at = (at + 12 + 15) & ~15;
+    const info = unpack(bytes.subarray(at, at + packed), plain, flags & 63);
+    at += packed;
+    if (flags & 0x200) at = (at + 15) & ~15;
+    const table = new DataView(info.buffer, info.byteOffset, info.byteLength);
+    const blocks = Array.from({ length: table.getUint32(16) }, (_, i) => {
+      const size = table.getUint32(24 + i * 10);
+      const block = unpack(bytes.subarray(at, at + size), table.getUint32(20 + i * 10), table.getUint16(28 + i * 10) & 63);
+      at += size;
+      return block;
+    });
+    const data = new Uint8Array(blocks.reduce((n, b) => n + b.length, 0));
+    blocks.reduce((n, b) => (data.set(b, n), n + b.length), 0);
+
+    // A névsor és az összegek két egymást követő tömb, ugyanannyi elemmel; a helyüket az árulja el, hogy végig értelmesek.
+    const d = new DataView(data.buffer);
+    const readAt = (o) => {
+      const count = d.getUint32(o, true);
+      if (count < 20 || count > 50000) return null;
+      const names = new Map();
+      let i = o + 4;
+      for (let n = 0; n < count; n++) {
+        if (i + 8 > data.length) return null;
+        const id = d.getInt32(i, true);
+        const size = d.getUint32(i + 4, true);
+        if (!size || size > 300 || i + 8 + size > data.length) return null;
+        const name = latin.decode(data.subarray(i + 8, i + 8 + size));
+        if (!/^[\w./ -]+$/.test(name)) return null;
+        names.set(id, name);
+        i = (i + 8 + size + 3) & ~3;
+      }
+      i += 4 + 4 * d.getUint32(i, true);
+      if (d.getUint32(i, true) !== count) return null;
+      i += 4;
+      const list = [];
+      for (let n = 0; n < count; n++) {
+        const hash = [...data.subarray(i + 4, i + 20)].map((b) => b.toString(16).padStart(2, '0')).join('');
+        list.push([names.get(d.getInt32(i, true)), hash]);
+        i += 24 + 4 * d.getUint32(i + 20, true);
+      }
+      return list;
+    };
+    for (let o = 0; o + 8 < data.length; o += 4) {
+      const list = readAt(o);
+      if (list) return list;
+    }
+    throw new Error('nincs benne névsor');
+  }
+
+  /** A játék egyik képcsomagját kéri: ami megvan a lemezen, azért nem megy ki kérés. */
+  async function assetFetch(run, args, url, [, base, name, kind]) {
+    const fixed = kind[0] === 'h';
+    const voice = ASSET_VOICE.exec(name)?.[1];
+    if (voice && voice !== load('hang', 'en')) store('hang', voice);
+    assets.busy++;
+    try {
+      return await run(fixed ? [args[0], { ...args[1], cache: 'force-cache' }] : args);
+    } finally {
+      assets.busy--;
+      assets.at = performance.now();
+      if (!fixed) fetchAhead(url, base, args[1]?.credentials).catch((e) => console.info('[SF Album] képek: az előre letöltés leállt:', e.message));
+    }
+  }
+
+  /** Előre letölti a képeket, de csak akkor, amikor a játék maga nem tölt semmit. */
+  async function fetchAhead(listUrl, base, credentials) {
+    if (!desktop?.gyorsitotar || assets.base === base) return;
+    assets.base = base;
+    const wait = (ms) => new Promise((r) => { setTimeout(r, ms); });
+    const quiet = async () => {
+      while (assets.busy || gameBusy || performance.now() - assets.at < 700 || navigator.onLine === false) await wait(200);
+    };
+    const pull = async (url) => {
+      const response = await plainFetch(`${url}#elore`, { credentials, cache: 'force-cache', priority: 'low' });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      return new Uint8Array(await response.arrayBuffer());
+    };
+    await wait(3000);
+    await quiet();
+    const list = readAssetList(await pull(listUrl));
+
+    // Megjegyezzük, mi van már meg (fájlonként egy bit). Ha a lemezről közben törölték, elölről kezdjük, de legfeljebb kétszer:
+    // ha a gép valamiért nem tartja meg a fájlokat, ne töltse le őket minden indításkor.
+    const sign = `${base}|${list.length}|${list.reduce((h, [, hash]) => (Math.imul(h, 31) + parseInt(hash.slice(0, 8), 16)) | 0, 7)}`;
+    let saved = load('kepek', null);
+    if (saved?.sign !== sign) saved = { sign, bytes: 0, done: '', lost: 0 };
+    else if ((await desktop.gyorsitotar()) < saved.bytes * 0.7) saved = { sign, bytes: 0, done: '', lost: saved.lost + 1 };
+    if (saved.lost > 2) throw new Error('a gép nem tartja meg a letöltött fájlokat');
+    const done = new Uint8Array(Math.ceil(list.length / 8));
+    done.set(Uint8Array.from(atob(saved.done), (c) => c.charCodeAt(0)).subarray(0, done.length));
+    const voice = load('hang', 'en');
+    const needed = list.map((_, i) => i).filter((i) => assetNeeded(list[i][0], voice));
+    const queue = needed.filter((i) => !(done[i >> 3] & (1 << (i & 7)))).sort((a, b) => assetRank(list[a][0]) - assetRank(list[b][0]));
+    const save = () => store('kepek', { ...saved, done: btoa(String.fromCharCode(...done)) });
+    assets.total = needed.length;
+    assets.left = queue.length;
+    if (!queue.length) return;
+    const began = performance.now();
+    const before = saved.bytes;
+    let errors = 0;
+    console.info(`[SF Album] képek: ${queue.length} fájl előre letöltése indul`);
+    const worker = async () => {
+      while (queue.length && errors < 10) {
+        await quiet();
+        const i = queue.shift();
+        if (i === undefined) break;
+        try {
+          const { length } = await pull(`${base}${list[i][0]}?h=${list[i][1]}`);
+          saved.bytes += length;
+          done[i >> 3] |= 1 << (i & 7);
+          assets.left--;
+          if (assets.left % 25 === 0) {
+            save();
+            scheduleRender(3000);
+          }
+        } catch {
+          errors++;
+          await wait(3000);
+        }
+      }
+    };
+    await Promise.all([worker(), worker(), worker()]);
+    save();
+    console.info(`[SF Album] képek: ${errors < 10 ? 'kész' : 'félbehagyva, a következő indításkor folytatom'}, ${Math.round((saved.bytes - before) / 1e6)} MB, ${Math.round((performance.now() - began) / 1000)} mp, hiba: ${errors}`);
+    assets.left = 0;
+    scheduleRender();
+  }
 
   // ---------- Esélyek ----------
-  // A számolás apró adagokban fut, hogy a játék ne akadjon.
+  // A számolás apró adagokban, a játék szüneteiben fut, kattintás után pedig fél másodpercig áll, hogy semmi se akadjon.
   const chances = new Map(); // kulcs -> { sig, v }
   let queue = [];
   let working = false;
@@ -1963,11 +2221,12 @@
     return myFighter && enemy ? later(key, `${mySig}|${stamp}`, () => winChance(myFighter, enemy)) : null;
   }
   /** Egy számítás eredménye; ha még nincs meg, a háttérben készül el, és addig a régi (vagy null) jön vissza. */
-  function later(key, sig, run) {
+  function later(key, sig, run, urgent = false) {
     const known = chances.get(key);
     if (known?.sig === sig) return known.v;
     const waiting = queue.find((q) => q.key === key);
     if (waiting) Object.assign(waiting, { sig, run });
+    else if (urgent) queue.unshift({ key, sig, run, urgent }); // amire épp vársz, az kerül előre
     else queue.push({ key, sig, run });
     if (!working) {
       working = true;
@@ -1975,19 +2234,31 @@
     }
     return known?.v ?? null;
   }
+  let drawnAt = 0;
   function work() {
-    const until = performance.now() + 8;
+    const hurry = Boolean(queue[0]?.urgent); // erre épp vársz: hosszabb adagokban, szünet nélkül
+    if (performance.now() - lastTouch < (hurry ? 100 : 500)) {
+      setTimeout(work, hurry ? 30 : 150);
+      return;
+    }
+    const until = performance.now() + (hurry ? 12 : 4);
     while (queue.length && performance.now() < until) {
-      const { key, sig, run } = queue.shift();
+      const { key, sig, run, urgent } = queue.shift();
       try {
         chances.set(key, { sig, v: run() });
       } catch (e) {
         console.warn('[SF Album] nem sikerült kiszámolni:', key, e);
         chances.set(key, { sig, v: null });
       }
+      // A sürgős eredmény azonnal látszik, a többi 2 másodpercenként frissül.
+      if ((urgent && !queue[0]?.urgent) || performance.now() - drawnAt > 2000) {
+        drawnAt = performance.now();
+        scheduleRender(urgent ? 100 : undefined);
+      }
     }
     if (queue.length) {
-      setTimeout(work, 15);
+      if (queue[0].urgent) setTimeout(work, 0);
+      else setTimeout(() => whenIdle(work, 100), 8);
     } else {
       working = false;
       scheduleRender();
@@ -2316,7 +2587,7 @@
       rerolls = Math.max(1, Math.min(5, Math.round(worst.gain * 10), Math.floor(mush * 0.02)));
       if (mush < 1 || (wantMount && mush < MOUNT_COST + rerolls)) rerolls = 0;
       const target = dungeonList.find((d) => d.enemy && d.chance > 0.001 && d.chance < 0.95);
-      if (target) after = ` Ezzel ${target.boss[0]} ellen kb. ${pct(target.chance)} → ${pct(winChance(withItem(worst.slot, worst.ideal), target.enemy, 1500))}.`;
+      if (target) after = ` Ezzel ${target.boss[0]} ellen kb. ${pct(target.chance)} → ${pct(later('csere', [mySig, worst.slot, worst.ideal, target.id, target.floor].join('|'), () => winChance(withItem(worst.slot, worst.ideal), target.enemy, 800)))}.`;
     }
     const shop = worst && [4, 6, 7].includes(worst.slot) ? 'varázsbolt' : 'fegyverbolt';
     rows.push({
@@ -2349,7 +2620,7 @@
     if (!myFighter || !me.gold || !me.raw.save) return null;
     const target = dungeonList.find((d) => d.enemy && d.chance > 0.001 && d.chance < 0.98);
     const key = [mySig, me.raw.save, me.gold, me.raw.equip, me.shopW, me.shopM, target?.id, target?.floor].join('|');
-    if (goldCache.key === key) return goldCache.value;
+    if (goldCache.key === key) return goldChances(goldCache);
     const save = me.raw.save.split('/').map(num);
     const main = CLASSES[myFighter.cls].main;
     const stats = [main, 3, 4];
@@ -2397,10 +2668,15 @@
     const value = {
       item, left: Math.floor(gold), gain: power(f, rival) / base - 1,
       rows: stats.map((i) => ({ name: ATTR_NAMES[i], points: points[i], price: statCost(save[40 + i] || save[30 + i]) })),
-      target, before: target ? winChance(myFighter, target.enemy, 2000) : null, after: target ? winChance({ ...f, hp: Math.ceil(f.hp) }, target.enemy, 2000) : null,
+      target,
     };
-    goldCache = { key, value };
-    return value;
+    goldCache = { key, value, now: myFighter, then: { ...f, hp: Math.ceil(f.hp) } };
+    return goldChances(goldCache);
+  }
+  /** Az esély a vásárlás előtt és után; a háttérben készül, addig „…” látszik. */
+  function goldChances({ key, value, now, then }) {
+    const chance = (name, f) => (value.target ? later(name, key, () => winChance(f, value.target.enemy, 800)) : null);
+    return { ...value, before: chance('arany1', now), after: chance('arany2', then) };
   }
 
   /** Hány gombát ér egy tárgy: a javulás és az számít, mennyi ideig hordod. */
@@ -3199,7 +3475,7 @@
   }
 
   /** A mostani tisztás egyik választása. */
-  function expChoice(x, i, runs = 1500) {
+  function expChoice(x, i, runs = 500) {
     const [id, shown] = x.roads[i];
     const left = Math.max(1, 11 - x.floor);
     const gold = expMode() === 'gold';
@@ -3224,8 +3500,14 @@
     const x = JSON.parse(JSON.stringify(me.exp));
     const of = JSON.stringify(x.roads); // az előző tisztás tanácsát ne mutassuk
     const sig = JSON.stringify([x.sim, x.roads, x.floor, x.target, expMode()]);
-    const parts = x.roads.map((_, i) => later(`exp${i}`, sig, () => ({ of, row: expChoice(x, i) })));
-    return parts.every((p) => p?.of === of) ? parts.map((p) => p.row).sort((a, b) => b.value - a.value) : null;
+    // Választásonként háromszor 500 végigjátszás, a három rész átlagából.
+    const rows = x.roads.map((_, i) => {
+      const parts = [0, 1, 2].map((part) => later(`exp${i}/${part}`, sig, () => ({ of, row: expChoice(x, i) }), true));
+      if (!parts.every((p) => p?.of === of)) return null;
+      const mean = (key) => parts.reduce((sum, p) => sum + p.row[key], 0) / parts.length;
+      return { ...parts[0].row, hero: mean('hero'), three: mean('three'), chests: mean('chests'), value: mean('value') };
+    });
+    return rows.every(Boolean) ? rows.sort((a, b) => b.value - a.value) : null;
   }
 
   /** A felkínált expedíciók sorrendben: besorolás, azonosnál a rövidebb. */
@@ -3386,10 +3668,11 @@
     const target = fights.filter((f) => !f.solo && f.chance >= 0.01 && f.chance < 0.95).sort((a, b) => b.chance - a.chance)[0];
     if (!squad || !target) return null;
     const sig = JSON.stringify(squad) + target.id + target.floor;
-    const rows = later(`tars${host}`, sig, () => MATES.concat('Te').map((name, i) => {
+    const parts = MATES.concat('Te').map((name, i) => later(`tars${host}/${i}`, sig, () => {
       const better = squad.map((f, k) => (k === i ? { ...f, attrs: f.attrs.map((v) => Math.round(v * 1.15)), hp: Math.round(f.hp * 1.15) } : f));
-      return { name, i, chance: gauntlet(better, target.enemy, 1500) };
-    }).sort((a, b) => b.chance - a.chance));
+      return { name, i, chance: gauntlet(better, target.enemy, 600) };
+    }));
+    const rows = parts.every(Boolean) ? parts.sort((a, b) => b.chance - a.chance) : null;
     return rows ? { target, rows } : null;
   }
 
@@ -3502,13 +3785,13 @@
       background: rgb(12 8 4 / .28); text-shadow: 0 1px 2px #000, 0 0 5px #000; pointer-events: none; transition: background .15s;
       contain: layout style; will-change: transform; } /* külön réteg: a játék minden képkockájánál ne kelljen újrarajzolni */
     .box:hover { background: rgb(20 14 8 / .92); }
-    .box header, .box li, .box summary, .box button, .box select, .box .album[open], .box .last { pointer-events: auto; }
+    .box header, .box li, .box button, .box .album, .box .last { pointer-events: auto; }
     .box.closed { width: auto; background: none; }
     header { display: flex; gap: 6px; align-items: center; padding: 6px 10px 2px; cursor: move; user-select: none; touch-action: none; }
     header b { flex: 1; font-weight: 600; opacity: .75; }
     header button { opacity: 0; transition: opacity .15s; } .box:hover header button, header button:focus-visible, .closed header button.toggle { opacity: 1; }
-    .closed header b, .closed header .open, .closed .body { display: none; }
-    button, select { font: inherit; font-size: 12px; color: inherit; background: #553d20; border: 1px solid #a57c3b; border-radius: 4px; padding: 1px 7px; cursor: pointer; text-shadow: none; }
+    .closed header b, .closed header .open, .closed header .big, .closed .body { display: none; }
+    button { font: inherit; font-size: 12px; color: inherit; background: #553d20; border: 1px solid #a57c3b; border-radius: 4px; padding: 1px 7px; cursor: pointer; text-shadow: none; }
     .body { padding: 0 10px 8px; }
     .auto { padding: 3px 0 5px; color: #ffc65c; } .auto div { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
     .auto small { display: block; font-size: 12px; } .auto .start { width: 100%; padding: 4px 8px; font-size: 13px; font-weight: 600; color: #fff; background: #3f6b2a; border-color: #8fe06a; }
@@ -3519,17 +3802,11 @@
     .tasks .soon::before { background: #ffc65c; } .tasks .tip::before { background: #9a8a70; } .tasks .soon, .tasks .tip { opacity: .8; } .tasks .more::before { display: none; }
     .tasks .more { opacity: .65; font-size: 12px; } .why { display: block; font-size: 12px; opacity: .85; }
     .last, .hint { margin-top: 4px; }
-    .album { margin-top: 4px; } .album summary { cursor: pointer; opacity: .85; list-style: none; } .album summary::before { content: '▸ '; } .album[open] summary::before { content: '▾ '; }
-    .filters { display: flex; gap: 6px; padding: 6px 0; } .filters select { flex: 1; min-width: 0; }
-    .list { max-height: 40vh; overflow: auto; }
-    table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th { text-align: right; font-weight: 600; opacity: .7; } th, td { padding: 2px 4px; } td { text-align: right; }
-    th:first-child, td:first-child { text-align: left; }
-    td.name { cursor: copy; max-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .album { margin-top: 4px; cursor: pointer; opacity: .85; } .album:hover { text-decoration: underline; }
     .new { color: #8fe06a; font-weight: 700; } .good { color: #8fe06a; } .mid, .warn { color: #ffc65c; } .bad { color: #ff8d7a; } .dim { opacity: .7; }
     [hidden] { display: none !important; }
   `;
-  let box, title, toggle, autoLine, tasks, last, hint, album, albumTop, list;
+  let box, title, toggle, autoLine, loading, tasks, last, hint, album;
 
   function select(options, value, onChange) {
     const s = el('select');
@@ -3575,32 +3852,18 @@
     title = el('b');
     const open = el('button', { className: 'open', textContent: 'Részletek', title: 'Minden számítás külön ablakban' });
     open.addEventListener('click', openHelper);
+    const big = el('button', { className: 'big', textContent: 'Album', title: 'Album ablak: célpontok, eredmények, automata' });
+    big.addEventListener('click', openAlbum);
     toggle = el('button', { className: 'toggle' });
-    const header = el('header', {}, title, open, toggle);
+    const header = el('header', {}, title, big, open, toggle);
     autoLine = el('div', { className: 'auto' });
+    loading = el('small', { className: 'dim', title: 'Csak egyszer kell. Utána a képernyők letöltés nélkül nyílnak meg.' });
     tasks = el('ul', { className: 'tasks' });
     last = el('div', { className: 'last' });
     hint = el('div', { className: 'hint warn' });
-    albumTop = el('summary');
-    list = el('div', { className: 'list' });
-    const rosterButton = el('button', { textContent: 'Szerverlista letöltése', title: 'A legjobb célpontok a Részletek ablakban jelennek meg' });
-    rosterButton.addEventListener('click', () => {
-      ui.cards = { ...ui.cards, roster: true };
-      if (!helper || helper.win.closed) openHelper();
-      if (me) downloadRoster();
-    });
-    album = el('details', { className: 'album', open: Boolean(ui.album) }, albumTop,
-      el('div', { className: 'filters' },
-        uiSelect('chance', [[0, 'Bármilyen esély'], [50, 'Legalább 50%'], [75, 'Legalább 75%'], [90, 'Legalább 90%']]),
-        uiSelect('level', [[0, 'Bármilyen szint'], [1, 'Max. az én szintem'], [3, 'Max. +2 szint'], [6, 'Max. +5 szint']])),
-      list, rosterButton);
-    album.addEventListener('toggle', () => {
-      if (ui.album === album.open) return;
-      ui.album = album.open;
-      store('ui', ui);
-      render();
-    });
-    box = el('div', { className: 'box' }, header, el('div', { className: 'body' }, autoLine, tasks, last, hint, album));
+    album = el('div', { className: 'album', title: 'Kattints az Album ablakhoz' });
+    album.addEventListener('click', openAlbum);
+    box = el('div', { className: 'box' }, header, el('div', { className: 'body' }, autoLine, loading, tasks, last, hint, album));
     root.append(el('style', { textContent: CSS }), box);
 
     toggle.addEventListener('click', () => {
@@ -3639,10 +3902,6 @@
   }
 
   const tone = (v) => (v === null || v === undefined ? '' : v >= 0.7 ? 'good' : v >= 0.3 ? 'mid' : 'bad');
-  const age = (t) => {
-    const min = Math.floor((Date.now() - t) / 60000);
-    return min < 60 ? `${min} p` : min < 1440 ? `${Math.floor(min / 60)} ó` : `${Math.floor(min / 1440)} n`;
-  };
   const tableOf = (heads, rows) => el('table', {}, el('tr', {}, ...heads.map((t) => el('th', { textContent: t }))), ...rows);
 
   // Vágólapra másol, és ezt láthatóan jelzi is.
@@ -3669,30 +3928,11 @@
     return { id, p, miss: missingOf(p), chance: chanceOf(`p${host}/${id}`, p.f, p.t) };
   });
 
-  const targetFits = ({ p, chance }) => (!ui.chance || (chance ?? -1) * 100 >= ui.chance) && (!ui.level || p.l <= me.level + ui.level - 1);
-  const targetRows = (all, limit) => rowsOf(all.filter(targetFits).slice(0, limit));
   const nameCell = (text) => {
     const cell = el('td', { className: 'name', textContent: text, title: 'Kattints a név másolásához' });
     cell.addEventListener('click', () => copyName(cell, text));
     return cell;
   };
-  /** Játékosok táblázatsorai; short: csak név, új tárgy, esély, szint. */
-  function rowsOf(entries, short = false) {
-    return entries.map(({ p, miss, chance }) => {
-        const name = el('td', {
-          className: 'name', textContent: (p.x ? '✗ ' : '') + p.n,
-          title: `Kattints a név másolásához${p.g ? `\nKlán: ${p.g}` : ''}${p.x ? '\nLegutóbb kikaptál tőle' : ''}`,
-        });
-        name.addEventListener('click', () => copyName(name, p.n));
-        return el('tr', {}, name,
-          el('td', { className: 'new', textContent: miss.length, title: miss.map((pos) => typeByPos.get(pos)).join(', ') }),
-          el('td', { className: tone(chance), textContent: chanceText(p, chance), title: whyNoChance(p) }),
-          el('td', { textContent: p.l }),
-          ...(short ? [] : [el('td', { textContent: p.r || '–' }), el('td', { textContent: age(p.t) })]));
-      });
-  }
-
-  const HEADS = ['Név', 'Új', 'Esély', 'Szint', 'Hely', 'Kora'];
   const HUD_TASKS = 5; // ennyi teendő látszik egyszerre a játékon
   const HUD_LAST = 120000; // eddig látszik a legutóbb megnézett játékos
 
@@ -3716,6 +3956,15 @@
     const o = overview();
     renderHud(o);
     renderHelper(o);
+    safeAlbum();
+  }
+
+  function safeAlbum() {
+    try {
+      renderAlbum();
+    } catch (e) {
+      console.warn('[SF Album] hiba az Album ablakban', e);
+    }
   }
 
   function renderHud(o) {
@@ -3729,6 +3978,8 @@
     autoLine.hidden = !me || (me.level < 10 && !me.book);
     if (auto.on || auto.pending) swap(autoLine, el('div', {}, el('span', { textContent: autoStatus() }), autoStopButton()), ...(auto.note ? [el('small', { textContent: auto.note })] : []));
     else swap(autoLine, autoStartButton(), ...(auto.note ? [el('small', { textContent: auto.note })] : []));
+    loading.hidden = assets.left < 50;
+    loading.textContent = `Képek letöltése: ${Math.floor(100 * (1 - assets.left / (assets.total || 1)))}%`;
     const seen = me && players[lastSeen];
     last.hidden = !seen || Date.now() - seen.t > HUD_LAST;
     album.hidden = !me?.book;
@@ -3764,32 +4015,32 @@
         el('span', { className: miss.length ? 'new' : 'dim', textContent: miss.length ? `${miss.length} új tárgy` : 'nincs új tárgy' }));
     }
 
-    const best = o.all.find((t) => t.chance >= 0.5);
-    albumTop.textContent = `Album: ${owned.size}${best ? ` · ${best.p.n} (${best.miss.length} új)` : ''}`;
-    if (ui.album) {
-      const foes = arenaFoes();
-      const rowsShown = rowsOf(o.all.filter(targetFits).slice(0, 50), true);
-      swap(list, ...(foes.length ? [tableOf(['Aréna most', 'Új', 'Esély', 'Szint'], rowsOf(foes, true))] : []),
-        rowsShown.length ? tableOf(HEADS.slice(0, 4), rowsShown)
-          : el('div', { className: 'dim', textContent: Object.keys(players).length ? 'Nincs a szűrőnek megfelelő játékos.' : 'Nézz meg játékosokat a Dicsőségcsarnokban.' }));
-    }
+    const best = autoChoices()[0];
+    album.textContent = `Album: ${albumCount()}${best ? ` · ${best.p.n} (+${best.miss.length})` : ''}`;
   }
 
   let pending = false;
-  function scheduleRender() {
+  /** Újrarajzolás, amikor a játéknak nincs dolga; ablakonként külön lépésben, hogy egyik se tartsa fel. */
+  function scheduleRender(within = 1000) {
     if (pending) return;
     pending = true;
-    setTimeout(() => {
+    setTimeout(() => whenIdle(() => {
       pending = false;
-      render();
-    }, 50);
+      const o = box && overview();
+      if (!box) return;
+      renderHud(o);
+      whenIdle(() => {
+        renderHelper(o);
+        whenIdle(safeAlbum, 500);
+      }, 500);
+    }, within), 50);
   }
 
   // ---------- Kész játékoslista a szerverről ----------
   // Csak a felhasználó kattintására töltődik le, a hof-cache.marenga.dev oldalról; a játékszerver felé nem megy kérés.
   const LIST_SITE = 'https://hof-cache.marenga.dev/';
   const LIST_CACHE = 'sfalbum-lista';
-  const LIST_SHOWN = 20;
+  const LIST_SHOWN = 40;
   const MIN_CHANCE = 0.3; // akit megnéztél, és ennél kisebb az esélyed, az kimarad
   const LIST_TYPES = { Weapon: 1, Shield: 2, BreastPlate: 3, FootWear: 4, Gloves: 5, Hat: 6, Belt: 7, Amulet: 8, Ring: 9, Talisman: 10 };
   const LIST_CLASSES = { Warrior: 0, Mage: 1, Scout: 2 };
@@ -3980,7 +4231,7 @@
       if (chosen) rosterJob(async (forHost) => useRoster(await chosen.arrayBuffer(), forHost, true));
       file.value = '';
     });
-    const button = el('button', { textContent: 'Lista letöltése' });
+    const button = el('button', { textContent: 'Lista frissítése' });
     button.addEventListener('click', downloadRoster);
     const level = select([[0, 'Max. az én szintem'], [2, 'Max. +2 szint'], [5, 'Max. +5 szint'], [10, 'Max. +10 szint']], ui.listLevel, (v) => {
       ui.listLevel = Number(v);
@@ -3988,7 +4239,7 @@
     });
     const link = el('a', { textContent: 'Lista kézi letöltése', target: '_blank', rel: 'noreferrer' });
     return {
-      button, link, results: el('div'),
+      button, link, state: el('span'),
       bar: el('div', { className: 'bar' }, button, level),
       manual: el('details', {}, el('summary', { textContent: 'Nem megy a letöltés?' }),
         el('p', {}, link, ', aztán válaszd ki a fájlt: ', file),
@@ -3997,45 +4248,44 @@
   }
 
   function renderRoster(content) {
-    if (!helper.roster) {
+    if (!albumWin.roster) {
       const c = buildRosterControls();
-      helper.roster = c;
-      content.replaceChildren(c.bar, c.results, c.manual);
+      albumWin.roster = c;
+      c.bar.append(c.state);
+      content.replaceChildren(c.bar, c.manual);
     }
-    restoreRoster();
-    const c = helper.roster;
+    const c = albumWin.roster;
     c.button.disabled = rosterBusy;
     c.link.href = `${LIST_SITE}${listIdent()}.zhof`;
-    const nodes = rosterMsg[0] ? [para(...rosterMsg)] : [];
-    if (roster?.host === host) {
-      const hours = (Date.now() - roster.time) / 3600000;
-      nodes.push(para(`${roster.players.size.toLocaleString('hu')} játékos, a lista kora: ${age(roster.time)}.${hours > 48 ? ' Ez már régi, tölts le frisset.' : ''}`, hours > 48 ? 'warn' : 'dim'));
-      if (!me.book) nodes.push(para('Nyisd meg egyszer az albumodat a játékban, mert addig minden tárgyat hiányzónak számolok.', 'warn'));
-      const rows = rosterTargets();
-      nodes.push(rows.length ? tableOf(HEADS, rowsOf(rows)) : para('Ezen a szinten nincs a listában olyan játékos, akinél új tárgyat találnál.'));
-      if (rows.length) nodes.push(para('Kattints a névre, keresd meg a Dicsőségcsarnokban, és nyisd meg a profilját: ekkor számolok esélyt.', 'dim'));
-    } else if (!rosterBusy && !rosterMsg[0]) {
-      nodes.push(para('Egy nyilvános, naponta frissülő listából kikeresem, kin van a legtöbb hiányzó tárgyad.'));
-    }
-    c.results.replaceChildren(...nodes);
+    const hours = roster?.host === host ? (Date.now() - roster.time) / 3600000 : 0;
+    [c.state.textContent, c.state.className] = rosterMsg[0] ? rosterMsg
+      : roster?.host !== host ? ['Nyilvános, naponta frissülő lista. Ha nincs a szerveredhez, a Dicsőségcsarnokból keresek.', 'dim']
+        : [`A lista ${hours < 48 ? `${Math.max(1, Math.round(hours))} órás` : `${Math.round(hours / 24)} napos, frissítsd`}.`, hours > 48 ? 'warn' : 'dim'];
   }
 
-  // ---------- Automata albumtámadás (teszt) ----------
+  // ---------- Albumtámadás ----------
   // Magától keres célpontot: a letöltött szerverlistából, vagy ha az nincs (új szerver), a Dicsőségcsarnokból a szinted környékén.
   // A játék saját kérésének formáját követi: ranglista (PlayerGetHallOfFame), profil (PlayerLookAt), támadás (PlayerArenaFight).
   // A működés mintája: github.com/the-marenga/sf-scrapbook-helper, a kérések leírása: github.com/the-marenga/sf-api (mindkettő MIT).
-  // Gombát nem költhet: a szerver várakozás közben is elfogadja a támadást, és gombát von le érte, ezért itt kell kivárni.
-  const AUTO_GAP = 10 * 60000 + 15000; // két támadás között mindig legalább ennyi, akármit küld a szerver
-  const AUTO_LOOKS = 10; // támadásonként legfeljebb ennyi profilt nyit meg
+  // Gomba: a szerver várakozás közben is elfogadja a támadást, de 1 gombát von le érte. Ezért itt dől el, mikor mehet ki kérés:
+  // ingyen csak lejárt várakozásnál, gombáért csak a beállított keretig (alapból 0).
+  const AUTO_GAP = 10 * 60000 + 15000; // két ingyenes támadás között mindig legalább ennyi, akármit küld a szerver
+  const AUTO_LOOKS = 10; // ingyenes támadásonként legfeljebb ennyi profilt nyit meg
+  const AUTO_LOOKS_PAID = 4; // gombásnál kevesebbet, mert azok sűrűn követik egymást
+  const AUTO_PAID_LEFT = 30; // ennyi másodperccel az ingyenes támadás előtt már nem fizet, inkább kivárja
+  const AUTO_HISTORY = 300; // ennyi támadás eredményét őrzi meg karakterenként
   const AUTO_ENOUGH = 7; // ennyi várható új tárgynál nem keres tovább
   const HOF_PAGE = 51; // ennyi játékos van a Dicsőségcsarnok egy lekért oldalán
-  const AUTO_PAUSE = 1500; // szünet két kérés között
+  const AUTO_PAUSE = 1500; // szünet két kérés között; lassú szervernél a kérés idejének háromszorosa
+  const AUTO_QUIET = 20000; // keresni csak akkor keres, ha ennyi ideje nem nyúltál a játékhoz
+  const AUTO_QUIET_FIGHT = 5000; // támadás előtt ennyi szünetet vár meg, de legfeljebb 3 percig
   const AUTO_FRESH = 3600000; // ennél régebben látott ellenfelet támadás előtt újra megnéz
   const AUTO_IDLE = 3 * 60000; // ha egy körben nem volt támadás, ennyit vár a következőig
+  const AUTO_IDLE_PAID = 20000; // gombás keretnél ennyit, ha van még kit megnézni
   const AUTO_LIMIT = 2 * 60000; // ha a szerver szerint túl sok a kérés, ennyit vár
   const AUTO_BUSY = ['too many request', 'cannot do this right now2'];
   const AUTO_LOSSES = 3; // ennyi egymás utáni vereségnél leáll
-  const auto = { on: false, pending: false, busy: false, who: '', checked: '', resume: null, note: '', looks: 0, nextAt: 0, fights: 0, wins: 0, items: 0, losses: 0, log: [], plan: null, skip: new Set(), hof: null };
+  const auto = { on: false, pending: false, busy: false, who: '', checked: '', resume: null, note: '', looks: 0, nextAt: 0, fights: 0, wins: 0, items: 0, losses: 0, mush: 0, restUntil: 0, manual: false, prep: false, prepared: -1, waiting: false, took: 0, log: [], skip: new Set(), hof: null };
   const pause = (ms) => new Promise((r) => { setTimeout(r, ms); });
 
   function autoLog(text, className = '') {
@@ -4047,13 +4297,15 @@
   }
   // Karakterenként megjegyezzük, hogy be van-e kapcsolva és hol tart, így újratöltés után magától folytatja.
   const autoKey = () => `${host}:auto:${me.name}`;
-  const autoSave = (on) => store(autoKey(), on ? { on, nextAt: auto.nextAt, fights: auto.fights, wins: auto.wins, items: auto.items, losses: auto.losses } : { on });
+  const autoSave = (on) => store(autoKey(), on ? { on, nextAt: auto.nextAt, fights: auto.fights, wins: auto.wins, items: auto.items, losses: auto.losses, mush: auto.mush } : { on });
   function autoStop(reason, className = 'warn') {
     if (!auto.on) return;
     auto.on = false;
     if (me && meKey() === auto.who) autoSave(false); // karakterváltásnál bekapcsolva marad, és visszatéréskor folytatja
     autoLog(`Leállt: ${reason}`, className);
   }
+  /** Hiba: futó automatát leállít; kézi műveletnél és előre keresésnél csak kiírja. */
+  const autoFail = (reason) => (auto.on && !auto.prep && !auto.manual ? autoStop(reason, 'bad') : autoLog(reason, 'bad'));
 
   /** Mi hiányzik még az induláshoz? Üres, ha minden megvan. */
   function autoBlocker() {
@@ -4066,6 +4318,12 @@
   /** Ennyi ezredmásodperc múlva ingyenes a következő támadás. */
   const autoWait = () => Math.max(0, auto.nextAt - Date.now(), wait(me.arenaAt) ? wait(me.arenaAt) * 1000 + 3000 : 0);
 
+  /** Fizethet-e most gombával: van még a keretből, és az ingyenes támadásig érdemi idő van hátra. */
+  const autoPays = () => auto.on && auto.mush < ui.autoMush && (me.mush ?? 0) > 0 && wait(me.arenaAt) > AUTO_PAID_LEFT;
+  const autoLive = () => auto.on || auto.manual;
+  /** Igaz, ha most nem mehet ki kérés: pihenni kell, vagy sem ingyen, sem gombáért nem támadhat. */
+  const autoHalt = () => auto.restUntil > Date.now() || (!auto.manual && !auto.prep && autoWait() > 0 && !autoPays());
+
   /** A feltételeknek megfelelő, már megnézett célpontok; elöl a legtöbb várható új tárgy. */
   function autoChoices(have = owned, skip = auto.skip) {
     return targets().filter((t) => t.chance !== null && t.chance * 100 >= ui.autoChance && !skip.has(t.id) && !stillBeatsMe(t.p) && t.p.n !== me.name)
@@ -4074,16 +4332,16 @@
         return { ...t, miss, value: t.chance * miss.length };
       }).filter((t) => t.miss.length >= ui.autoNew).sort((a, b) => b.value - a.value || a.p.l - b.p.l);
   }
-  /** Szerverlistás játékosok, akiken több új tárgy van, mint amennyit a legjobb ismert célponttól várunk. */
-  const autoUnseen = () => (roster?.host === host ? rosterTargets() : [])
-    .filter((t) => t.p.listed && !auto.skip.has(t.p.n) && t.miss.length >= ui.autoNew && t.miss.length > (autoChoices()[0]?.value ?? 0));
+  /** Szerverlistás, még meg nem nézett játékosok, akiken több új tárgy van a megadottnál; alapból annál, amit a legjobb ismert célpont hozna. */
+  const autoUnseen = (floor = autoChoices()[0]?.value ?? 0) => (roster?.host === host ? rosterTargets() : [])
+    .filter((t) => t.p.listed && !auto.skip.has(t.p.n) && t.miss.length >= ui.autoNew && t.miss.length > floor);
 
   // ---------- Célpontkeresés a Dicsőségcsarnokban ----------
   /** A ranglista sorai: helyezés, név, klán, szint, becsület… */
   const parseRanks = (value) => (value ?? '').split(';').map((row) => row.split(','))
     .filter((f) => num(f[0]) > 0 && f[1] && num(f[3]) > 0).map((f) => ({ r: num(f[0]), n: f[1], l: num(f[3]) }));
   const levelBand = () => Math.max(2, Math.round(me.level * 0.05));
-  const newHof = () => ({ pool: new Map(), seen: new Set(), low: -1, high: Infinity, home: null, aim: me.level });
+  const newHof = () => ({ who: meKey(), pool: new Map(), seen: new Set(), low: -1, high: Infinity, home: null, aim: me.level });
 
   /** A következő lekérendő oldal: felezéssel megkeresi a szinted környékét, aztán onnan halad kifelé. */
   function hofPage() {
@@ -4104,8 +4362,10 @@
     const { hof } = auto;
     const page = hofPage();
     if (page === null) return false;
+    if (!auto.manual) await gameQuiet(AUTO_QUIET);
+    if (!autoLive()) return false;
     const data = await sendGame('PlayerGetHallOfFame', `${26 + HOF_PAGE * page}//25/25`);
-    await pause(AUTO_PAUSE);
+    await pause(Math.max(AUTO_PAUSE, auto.took * 3));
     if (autoLimited(data)) return false;
     if ('error' in data) throw new Error(`a ranglistára ezt válaszolta a játék: ${data.error}`);
     if (num(data.maxrank)) hof.last = Math.floor((num(data.maxrank) - 1) / HOF_PAGE);
@@ -4124,7 +4384,7 @@
   /** A következő megnézendő játékos a ranglistából: akinek a szintje a legközelebb van ahhoz, akit még jó eséllyel megversz. */
   async function hofNext() {
     const known = new Set(Object.values(players).map((p) => p.n));
-    for (let pages = 0; pages < 16 && auto.on; pages++) {
+    for (let pages = 0; pages < 16 && autoLive(); pages++) {
       const [best] = [...auto.hof.pool.values()].filter((p) => p.n !== me.name && !known.has(p.n) && !auto.skip.has(p.n) && p.l <= me.level + levelBand() && p.l >= me.level * 0.6)
         .sort((a, b) => Math.abs(a.l - auto.hof.aim) - Math.abs(b.l - auto.hof.aim) || a.r - b.r);
       // Csak a szintednek megfelelő környéken elégszünk meg a legközelebbivel.
@@ -4134,19 +4394,21 @@
     return null;
   }
 
-  /** Próba: milyen sorrendben támadna, ha minden harcot megnyerne. Nem küld semmit. */
-  function autoPlan() {
+  /** A következő támadások sorban, mindig a legtöbb várható új tárggyal; minden sor csak azt számolja, ami az előzők után is új. */
+  function albumQueue(count) {
     const have = new Set(owned);
-    const used = new Set(auto.skip);
+    let rest = autoChoices();
     const rows = [];
-    while (rows.length < ui.autoMax) {
-      const [t] = autoChoices(have, used);
-      if (!t) break;
+    while (rows.length < count && rest.length) {
+      const [t] = rest;
       rows.push(t);
-      used.add(t.id);
       for (const pos of t.miss) have.add(pos);
+      rest = rest.slice(1).map((r) => {
+        const miss = r.miss.filter((pos) => !have.has(pos));
+        return { ...r, miss, value: r.chance * miss.length };
+      }).filter((r) => r.miss.length >= ui.autoNew).sort((a, b) => b.value - a.value || a.p.l - b.p.l);
     }
-    return { rows, unseen: autoUnseen().slice(0, 3) };
+    return rows;
   }
 
   /** Egy kérés a játékszervernek, a játék legutóbbi kérésének mintájára. */
@@ -4155,7 +4417,9 @@
     const url = new URL(gameRequest.url);
     url.searchParams.set('req', req);
     url.searchParams.set('params', btoa(String.fromCharCode(...new TextEncoder().encode(params))).replace(/\+/g, '-').replace(/\//g, '_'));
+    const sent = performance.now();
     const response = await gameFetch(url.href, { headers: gameRequest.headers, credentials: gameRequest.credentials });
+    auto.took = performance.now() - sent;
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const text = await response.text();
     safeHandle(url.href, text);
@@ -4165,16 +4429,18 @@
   /** A szerver kéréskorlátját tiszteletben tartjuk: ilyenkor nem próbálkozunk tovább, hanem várunk. */
   function autoLimited(data) {
     if (!AUTO_BUSY.includes(data.error?.trim().toLowerCase())) return false;
-    auto.nextAt = Math.max(auto.nextAt, Date.now() + AUTO_LIMIT);
+    auto.restUntil = Date.now() + AUTO_LIMIT;
     autoLog('A szerver szerint most túl sok a kérés, várok két percet.', 'dim');
     return true;
   }
 
   /** Újra megnézi a profilt, és megvárja, amíg az új esély elkészül. Hamis, ha nem sikerült. */
   async function autoLook(t) {
+    if (!auto.manual) await gameQuiet(AUTO_QUIET);
+    if (!autoLive()) return false;
     const from = Date.now();
     const data = await sendGame('PlayerLookAt', t.p.n);
-    await pause(AUTO_PAUSE);
+    await pause(Math.max(AUTO_PAUSE, auto.took * 3));
     if (autoLimited(data)) return false;
     auto.looks++;
     auto.skip.add(t.p.n); // ebben a menetben nem nézzük meg újra
@@ -4188,57 +4454,108 @@
     return true;
   }
 
-  async function autoRound() {
+  /** Profilokat néz meg, hogy legyen miből választani. Hamis, ha közben le kellett állni. */
+  async function autoScout(max, enough) {
     let failed = 0;
     auto.looks = 0;
-    while (auto.looks < AUTO_LOOKS && (autoChoices()[0]?.value ?? 0) < AUTO_ENOUGH) {
-      const listed = autoUnseen();
+    if (auto.hof?.who !== meKey()) auto.hof = newHof();
+    while (auto.looks < max && (autoChoices()[0]?.value ?? 0) < enough) {
+      const listed = enough === Infinity ? autoUnseen(0) : autoUnseen();
       const next = listed.find((t) => t.p.l <= auto.hof.aim) ?? listed[0] ?? (await hofNext());
-      if (!auto.on || autoWait()) return;
+      if (!autoLive() || autoHalt()) return false;
       if (!next) break;
       const seen = await autoLook(next);
-      if (!auto.on || autoWait()) return;
+      if (!autoLive() || autoHalt()) return false;
       failed = seen ? 0 : failed + 1;
-      if (failed === 3) return autoStop('három profilt sem sikerült megnézni egymás után. Töltsd újra a játékot.', 'bad');
+      if (failed === 3) {
+        autoFail('három profilt sem sikerült megnézni egymás után. Töltsd újra a játékot.');
+        return false;
+      }
       // Tanulunk a találatból: erős volt, lejjebb keresünk; könnyű volt, feljebb.
       const found = seen && targets().find((t) => t.p.n === next.p.n);
       if (found && found.chance !== null) auto.hof.aim = Math.max(me.level * 0.7, Math.min(me.level + levelBand(), auto.hof.aim + (found.chance * 100 < ui.autoChance ? -1 : found.chance > 0.95 ? 1 : 0) * Math.max(1, levelBand() / 2)));
       scheduleRender();
     }
+    return true;
+  }
+
+  async function autoRound() {
+    const paid = autoWait() > 0;
+    const ready = !paid && auto.prepared === auto.fights && autoChoices().length > 0; // a várakozás alatt már kerestünk
+    if (!ready && !(await autoScout(paid ? AUTO_LOOKS_PAID : AUTO_LOOKS, AUTO_ENOUGH))) return;
     for (let i = 0; i < 3; i++) {
       const [t] = autoChoices();
-      if (!t) break;
+      if (!t || (autoWait() > 0 && t.value < ui.autoMushNew)) break;
       if (Date.now() - t.p.t <= AUTO_FRESH) return autoAttack(t);
       await autoLook(t); // régi adat: frissítés után újraválasztunk
-      if (!auto.on || autoWait()) return;
+      if (!autoLive() || autoHalt()) return;
     }
-    auto.nextAt = Date.now() + AUTO_IDLE;
-    if (!auto.looks) autoStop('nem találtam több célpontot. Vedd lejjebb a legkisebb esélyt a Részletekben.');
+    const more = paid && auto.looks > 0; // van még jelölt, hamar megnézzük a következőket
+    auto.restUntil = Date.now() + (more ? AUTO_IDLE_PAID : autoWait() ? Math.min(autoWait(), AUTO_IDLE) : AUTO_IDLE);
+    if (!auto.looks && !autoChoices().length) autoStop('nem találtam több célpontot. Vedd lejjebb a legkisebb esélyt az Album ablakban.');
+    else if (more) scheduleRender();
+    else if (paid) autoLog(`Gombáért most senki sem ad legalább ${ui.autoMushNew} új tárgyat.`, 'dim');
     else autoLog(`${auto.looks} játékost megnéztem, de egyik sem felelt meg. Keresek tovább.`, 'dim');
   }
 
+  // ---------- Támadások naplója ----------
+  const fightsKey = () => `${host}:harcok:${me.name}`;
+  /** Korábbi támadások, a legújabb elöl: { t: idő, n: név, l: szint, c: esély, w: nyert, g: új tárgyak, k: mik, m: gomba }. */
+  const albumFights = () => load(fightsKey(), []);
+  /** „2 gyűrű, sisak” alakú felsorolás. */
+  function kindsOf(positions) {
+    const count = new Map();
+    for (const pos of positions) count.set(typeByPos.get(pos), (count.get(typeByPos.get(pos)) ?? 0) + 1);
+    return [...count].sort((a, b) => b[1] - a[1]).map(([name, n]) => (n > 1 ? `${n} ${name}` : name)).join(', ');
+  }
+
+  /** Egy támadás. Ha le kell várni az ingyeneset, 1 gombába kerül; az automata ezt csak a keretéből teheti meg. */
   async function autoAttack(t) {
-    if (autoWait()) return; // közben kézzel támadtál
-    const [mush, before] = [me.mush, owned.size];
-    auto.nextAt = Date.now() + AUTO_GAP; // a küldés előtt, hogy hiba vagy újratöltés után se próbálkozzon rögtön újra
-    autoSave(true);
-    const data = await sendGame('PlayerArenaFight', `${t.p.n}/0`);
+    if (!auto.manual) await gameQuiet(AUTO_QUIET_FIGHT, 180000); // az ár csak ezután dől el: közben te is támadhattál
+    if (!autoLive()) return;
+    const paid = autoWait() > 0;
+    if (paid && !auto.manual && !autoPays()) return; // közben kézzel támadtál
+    if (paid && !(me.mush > 0)) return autoFail('nincs gombád, várd meg az ingyenes támadást.');
+    const [mush, before] = [me.mush, new Set(owned)];
+    // A küldés előtt számoljuk el, hogy hiba vagy újratöltés után se próbálkozzon rögtön újra.
+    if (!paid) auto.nextAt = Date.now() + AUTO_GAP;
+    else if (!auto.manual) auto.mush++;
+    if (auto.on) autoSave(true);
+    const data = await sendGame('PlayerArenaFight', `${t.p.n}/${paid ? 1 : 0}`);
     if (autoLimited(data)) return;
-    if ('error' in data || !data.fightresult) {
-      autoStop(`${t.p.n} megtámadására a játék ezt válaszolta: ${data.error || 'nem jött harceredmény'}.`, 'bad');
-      return;
-    }
+    if ('error' in data || !data.fightresult) return autoFail(`${t.p.n} megtámadására a játék ezt válaszolta: ${data.error || 'nem jött harceredmény'}.`);
     const won = num(data.fightresult.split('/')[0]) !== 0;
-    const gained = owned.size - before;
+    const fresh = [...owned].filter((pos) => !before.has(pos));
+    const spent = (mush ?? 0) - (me.mush ?? 0);
+    if (paid && !spent) me.mush--; // ha a válaszban nem jött új gombaszám
+    store(fightsKey(), [{ t: Date.now(), n: t.p.n, l: t.p.l, c: t.chance, w: won, g: fresh.length, k: kindsOf(fresh), m: paid ? 1 : 0 }, ...albumFights()].slice(0, AUTO_HISTORY));
+    autoLog(`${won ? 'Győzelem' : 'Vereség'}: ${t.p.n} (${t.p.l}. szint, ${pct(t.chance)})${won ? `, +${fresh.length} új tárgy` : ''}${paid ? ', 1 gomba' : ''}.`, won ? 'good' : 'bad');
+    if (!auto.on) return;
     auto.fights++;
     auto.wins += won ? 1 : 0;
-    auto.items += gained;
+    auto.items += fresh.length;
     auto.losses = won ? 0 : auto.losses + 1;
-    autoLog(`${won ? 'Győzelem' : 'Vereség'}: ${t.p.n} (${t.p.l}. szint, ${pct(t.chance)})${won ? `, +${gained} új tárgy` : ''}.`, won ? 'good' : 'bad');
     autoSave(true);
-    if (me.mush < mush) autoStop(`${mush - me.mush} gombával kevesebb lett a támadás után. Ennek nem lett volna szabad megtörténnie.`, 'bad');
+    if (spent > (paid ? 1 : 0)) autoStop(`${spent} gombával kevesebb lett a támadás után, ${paid ? 'pedig egy támadás 1-be kerül' : 'pedig ez ingyenes volt'}.`, 'bad');
     else if (auto.losses >= AUTO_LOSSES) autoStop(`${AUTO_LOSSES} vereség egymás után. A számolt esély valószínűleg nem pontos.`, 'bad');
     else if (auto.fights >= ui.autoMax) autoStop(`megvolt a beállított ${ui.autoMax} támadás.`, 'good');
+  }
+
+  /** Egy kézzel indított művelet (támadás, profil megnézése, keresés); közben az automata vár. */
+  async function albumManual(job) {
+    if (auto.busy) return;
+    auto.note = autoBlocker();
+    if (!auto.note) {
+      Object.assign(auto, { manual: true, busy: true, who: meKey(), looks: 0 });
+      render();
+      try {
+        await job();
+      } catch (e) {
+        autoFail(`hiba történt (${e?.message ?? e}).`);
+      }
+      Object.assign(auto, { manual: false, busy: false });
+    }
+    render();
   }
 
   async function autoStep() {
@@ -4257,20 +4574,27 @@
     if (!auto.on && me && auto.checked !== meKey()) {
       auto.checked = meKey();
       auto.nextAt = 0; // a várakozás karakterenként külön számít
+      auto.restUntil = 0;
       auto.note = '';
       const saved = load(autoKey(), null);
       if (saved?.on) await autoStart(saved);
       return;
     }
-    if (!auto.on) return;
-    if (autoWait()) return;
+    if (!auto.on || auto.restUntil > Date.now()) return;
+    // Amíg az ingyenes támadásra várunk, egyszer előre megkeressük a következő célpontokat.
+    const prepare = autoHalt();
+    if (prepare && auto.prepared === auto.fights) return;
     auto.busy = true;
     try {
-      await autoRound();
+      if (prepare) {
+        Object.assign(auto, { prepared: auto.fights, prep: true });
+        await autoScout(AUTO_LOOKS, Infinity);
+      } else await autoRound();
     } catch (e) {
-      autoStop(`hiba történt (${e?.message ?? e}).`, 'bad');
+      autoFail(`hiba történt (${e?.message ?? e}).`);
     } finally {
       auto.busy = false;
+      auto.prep = false;
       scheduleRender();
     }
   }
@@ -4289,8 +4613,8 @@
       render();
       return;
     }
-    const { fights = 0, wins = 0, items: got = 0, losses = 0, nextAt = 0 } = resume ?? {};
-    Object.assign(auto, { on: true, busy: true, who: meKey(), nextAt: Math.max(auto.nextAt, nextAt), fights, wins, items: got, losses, looks: 0, plan: null, hof: newHof() });
+    const { fights = 0, wins = 0, items: got = 0, losses = 0, mush = 0, nextAt = 0 } = resume ?? {};
+    Object.assign(auto, { on: true, busy: true, who: meKey(), nextAt: Math.max(auto.nextAt, nextAt), fights, wins, items: got, losses, mush, restUntil: 0, prepared: -1, looks: 0, hof: newHof() });
     auto.skip.clear();
     autoSave(true);
     autoLog(resume?.fights ? `Folytatom, eddig ${fights} támadás.` : 'Elindítva.', 'good');
@@ -4302,16 +4626,21 @@
     autoStep();
   }
 
-  const autoStatus = () => auto.pending ? 'Album: indulásra vár' : `Album ${auto.fights}/${ui.autoMax}${auto.items ? `, +${auto.items} tárgy` : ''}: ${autoWait() ? mins(autoWait() / 1000) : auto.busy ? `keresek${auto.looks ? ` (${auto.looks})` : ''}` : 'indul'}`;
+  const autoStatus = () => {
+    if (auto.pending) return 'Album: indulásra vár';
+    const now = auto.waiting ? 'megvárom, amíg játszol' : auto.busy ? `keresek${auto.looks ? ` (${auto.looks})` : ''}` : auto.restUntil > Date.now() ? `pihen ${mins((auto.restUntil - Date.now()) / 1000)}` : autoWait() && !autoPays() ? mins(autoWait() / 1000) : 'mindjárt';
+    return `Album ${auto.fights}/${ui.autoMax}${auto.items ? `, +${auto.items} tárgy` : ''}${auto.mush ? `, ${auto.mush} gomba` : ''}: ${now}`;
+  };
+  function autoHaltByUser() {
+    auto.pending = false;
+    autoStop('te állítottad le.', 'good');
+    if (me) autoSave(false);
+    auto.note = '';
+    render();
+  }
   function autoStopButton() {
     const button = el('button', { textContent: 'Leállítás' });
-    button.addEventListener('click', () => {
-      auto.pending = false;
-      autoStop('te állítottad le.', 'good');
-      if (me) autoSave(false);
-      auto.note = '';
-      render();
-    });
+    button.addEventListener('click', autoHaltByUser);
     return button;
   }
 
@@ -4319,51 +4648,6 @@
     const button = el('button', { className: 'start', textContent: 'Album gyűjtése magától' });
     button.addEventListener('click', () => autoStart());
     return button;
-  }
-
-  function buildAutoControls() {
-    const test = el('button', { textContent: 'Próba: kit támadna?' });
-    test.addEventListener('click', () => {
-      auto.plan = autoPlan();
-      render();
-    });
-    const start = el('button', { textContent: 'Éles indítás' });
-    start.addEventListener('click', () => autoStart());
-    const stop = autoStopButton();
-    return {
-      test, start, stop, results: el('div'),
-      bar: el('div', { className: 'bar' }, test, start, stop,
-        uiSelect('autoChance', [[60, 'Legalább 60% esély'], [70, 'Legalább 70% esély'], [80, 'Legalább 80% esély'], [90, 'Legalább 90% esély']]),
-        uiSelect('autoNew', [[1, 'Legalább 1 új tárgy'], [2, 'Legalább 2 új tárgy'], [3, 'Legalább 3 új tárgy'], [5, 'Legalább 5 új tárgy']]),
-        uiSelect('autoMax', [[1, '1 támadás'], [3, '3 támadás'], [5, '5 támadás'], [10, '10 támadás'], [20, '20 támadás'], [50, '50 támadás']])),
-    };
-  }
-
-  function renderAuto(content) {
-    if (!helper.auto) {
-      helper.auto = buildAutoControls();
-      content.replaceChildren(helper.auto.bar, helper.auto.results);
-    }
-    const c = helper.auto;
-    const blocker = autoBlocker();
-    c.test.disabled = auto.on || !me.book || !myFighter;
-    c.start.disabled = auto.on || auto.pending;
-    c.stop.disabled = !auto.on && !auto.pending;
-    const nodes = [];
-    if (auto.on) nodes.push(para(`${autoStatus()}. Győzelem: ${auto.wins}/${auto.fights}.`, 'good'));
-    else if (blocker) nodes.push(para(blocker, 'warn'));
-    if (auto.plan) {
-      const { rows, unseen } = auto.plan;
-      if (rows.length) {
-        nodes.push(para(`Próba, semmi nem ment ki. Ebben a sorrendben támadna (+${rows.reduce((sum, t) => sum + t.miss.length, 0)} tárgy):`),
-          tableOf(['Név', 'Új', 'Esély', 'Szint'], rows.map((t) => el('tr', {}, nameCell(t.p.n), el('td', { className: 'new', textContent: t.miss.length }),
-            el('td', { className: tone(t.chance), textContent: pct(t.chance) }), el('td', { textContent: t.p.l })))));
-      } else nodes.push(para('Próba: a már megnézett játékosok közt nincs jó célpont. Élesben magától keres.', 'warn'));
-      if (unseen.length) nodes.push(para(`Élesben előbb megnézné: ${unseen.map((t) => `${t.p.n} (${t.miss.length} új)`).join(', ')}.`, 'dim'));
-    }
-    if (auto.log.length) nodes.push(el('ul', {}, ...auto.log.map((l) => el('li', { className: l.className, textContent: `${l.at} ${l.text}` }))));
-    nodes.push(para('A játék szabályzata tiltja, kitiltás járhat érte. Gombát nem költ.', 'warn'));
-    c.results.replaceChildren(...nodes);
   }
 
   // ---------- A lényeg egy sorban ----------
@@ -4415,18 +4699,6 @@
       const [n] = f.next;
       return n ? [`${n.name} ${n.from + 1}. szint${n.lack.length ? ` (kell még ${n.lack[0]})` : ''}`, n.lack.length ? 'mid' : 'good'] : ['Minden kész', 'dim'];
     },
-    target(o) {
-      const best = o.all.find((t) => t.chance >= 0.5);
-      return best ? [`${best.p.n}: ${best.miss.length} új (${pct(best.chance)})`, 'good'] : ['Nézz meg pár játékost', 'dim'];
-    },
-    roster() {
-      restoreRoster();
-      if (rosterMsg[0]) return rosterMsg;
-      if (roster?.host !== host) return ['Nincs letöltve', 'dim'];
-      const [best] = rosterTargets();
-      return best ? [`Nézd meg: ${best.p.n} (${best.miss.length} új)`, 'good'] : ['Nincs új célpont', 'dim'];
-    },
-    auto: () => (auto.on || auto.pending ? [autoStatus(), 'good'] : ['Kikapcsolva', 'dim']),
     dungeon(o) {
       if (!o.dungeonList.length) return ASK('kazamaták');
       if (dungeonStop()) return [`Tartogasd a ${STOP.to}. szintig`, 'mid'];
@@ -4452,6 +4724,7 @@
     hell() {
       const uw = underworld();
       if (!uw?.built) return me.level < 125 ? null : uw ? ['Még nincs alvilágod', 'dim'] : ASK('alvilág');
+      restoreRoster(); // a listából is ajánlunk célpontot
       if (uw.lured >= LURES) return ['Mára kész', 'dim'];
       const [safe] = lurePlan(uw).safe;
       return safe ? [`Csald be: ${safe.p.n} (${pct(safe.chance)})`, 'good'] : ['Nincs biztos célpont', 'mid'];
@@ -4481,11 +4754,151 @@
   // [csoport, [[azonosító, cím], …]]; az utolsó csoport alapból csukva van.
   const CARDS = [
     ['Ma', [['exped', 'Expedíció'], ['event', 'Esemény'], ['spend', 'Gomba'], ['stat', 'Arany'], ['gear', 'Bolt és hátizsák'], ['daily', 'Napi rutin'], ['start', 'Szerverkezdés']]],
-    ['Album', [['target', 'Kit támadj'], ['roster', 'Szerverlista'], ['auto', 'Automata támadás (teszt)']]],
     ['Harcok', [['dungeon', 'Kazamaták'], ['team', 'Torony, árnyék, Forgószél'], ['pets', 'Állatok'], ['hell', 'Alvilág']]],
     ['Fejlesztés', [['upgrade', 'Leggyengébb tárgyad'], ['fort', 'Erőd']]],
     ['Ritkán kell', [['guide', 'Hol tartasz'], ['plan', 'Gombaterv'], ['setup', 'Csomagok'], ['vip', 'VIP'], ['cls', 'Kaszt új szerverre']]],
   ];
+
+  // ---------- Album ablak ----------
+  // Minden, ami az albumhoz kell: hány játékos van, kit támadsz következőnek, mi jött be eddig, és az automata beállításai.
+  const ALBUM_CSS = `
+    body { padding: 16px 20px 24px; }
+    #figures { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
+    .figure { background: #261b10; border: 1px solid #46341d; border-radius: 8px; padding: 10px 14px; min-width: 0; }
+    .figure h2 { font-size: 12px; font-weight: 600; margin: 0; color: #c8a466; } .figure b { display: block; font-size: 26px; line-height: 1.2; font-variant-numeric: tabular-nums; }
+    .figure small { color: #b7a585; font-size: 13px; } .figure progress { width: 100%; height: 6px; margin-top: 6px; accent-color: #8fe06a; }
+    #control { background: #261b10; border: 1px solid #46341d; border-radius: 8px; padding: 12px 14px; margin: 8px 0; }
+    #control .bar { align-items: center; gap: 8px 14px; } #control label { margin: 0; gap: 6px; } #control input { width: 64px; }
+    #control .go { background: #3f6b2a; border-color: #8fe06a; font-weight: 600; padding: 5px 18px; } #control .stop { background: #7a2f1c; border-color: #ff8d7a; font-weight: 600; padding: 5px 18px; }
+    #state { margin: 8px 0 0; min-height: 1.45em; }
+    #columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(460px, 100%), 1fr)); gap: 8px 20px; align-items: start; }
+    h3 { font-size: 14px; margin: 14px 0 4px; color: #c8a466; } td { white-space: nowrap; } td.name { max-width: 190px; overflow: hidden; text-overflow: ellipsis; } td button { padding: 1px 10px; font-size: 13px; }
+    tr.next td { background: #2f3f22; } td.kinds { text-align: left; color: #b7a585; white-space: normal; font-size: 13px; } #history th:nth-child(4) { text-align: left; }
+    #control .mush { margin-top: 10px; color: #c8b48f; } #roster { margin-top: 16px; } #roster .bar { align-items: center; }
+  `;
+  const QUEUE_SHOWN = 15;
+  const HISTORY_SHOWN = 20;
+  let albumWin = null; // { win, figures, go, state, queue, history, rosterBox, roster }
+
+  function openAlbum() {
+    const win = window.open('', 'sfAlbumAblak', 'popup,width=1180,height=860');
+    if (!win) {
+      window.alert('A böngésző letiltotta az Album ablakot. Engedélyezd a felugró ablakokat az sfgame.net oldalon.');
+      return;
+    }
+    inDoc(win.document, () => buildAlbum(win));
+    win.focus();
+    render();
+  }
+
+  function buildAlbum(win) {
+    const doc = win.document;
+    doc.documentElement.lang = 'hu';
+    doc.head.replaceChildren(doc.createElement('title'), el('style', { textContent: HELPER_CSS + ALBUM_CSS }));
+    doc.title = 'SF album';
+    const go = el('button');
+    go.addEventListener('click', () => (auto.on || auto.pending ? autoHaltByUser() : autoStart()));
+    const search = el('button', { textContent: 'Keresés támadás nélkül', title: `Megnéz ${AUTO_LOOKS} új játékost, hogy több célpont közül választhass` });
+    search.addEventListener('click', () => albumManual(() => autoScout(AUTO_LOOKS, Infinity)));
+    const amount = (key, max) => {
+      const input = el('input', { type: 'number', min: 0, max, value: ui[key] });
+      input.addEventListener('change', () => {
+        ui[key] = Math.max(0, Math.min(max, Math.round(num(input.value))));
+        input.value = ui[key];
+        store('ui', ui);
+        render();
+      });
+      return input;
+    };
+    const state = el('p', { id: 'state' });
+    const control = el('div', { id: 'control' }, el('div', { className: 'bar' }, go, search,
+      uiSelect('autoChance', [[50, 'Legalább 50% esély'], [60, 'Legalább 60% esély'], [70, 'Legalább 70% esély'], [80, 'Legalább 80% esély'], [90, 'Legalább 90% esély']]),
+      uiSelect('autoNew', [[1, 'Legalább 1 új tárgy'], [2, 'Legalább 2 új tárgy'], [3, 'Legalább 3 új tárgy'], [5, 'Legalább 5 új tárgy']]),
+      uiSelect('autoMax', [[1, '1 támadás'], [3, '3 támadás'], [5, '5 támadás'], [10, '10 támadás'], [20, '20 támadás'], [50, '50 támadás'], [100, '100 támadás']])),
+    el('div', { className: 'bar mush' },
+      el('label', { title: 'Ennyi gombát költhet az automata egy indítás alatt. 0: csak ingyen támad, kb. 10 percenként.' }, 'Gombakeret:', amount('autoMush', 9999)),
+      el('label', { title: 'Gombát csak olyan támadásra ad, ahol legalább ennyi új tárgy várható.' }, 'csak ha legalább', amount('autoMushNew', 10), 'új tárgy várható')), state);
+    const box = (id) => el('div', { id });
+    const [figures, queue, history, rosterBox] = ['figures', 'queue', 'history', 'roster'].map(box);
+    doc.body.replaceChildren(figures, control, el('div', { id: 'columns' }, queue, history), rosterBox);
+    albumWin = { win, figures, go, state, queue, history, rosterBox, roster: null };
+  }
+  window.addEventListener('pagehide', () => {
+    if (albumWin && !albumWin.win.closed) albumWin.figures.replaceChildren(el('b', { className: 'warn', textContent: 'A játék bezárult vagy újratöltött. Nyisd meg újra az „Album” gombbal.' }));
+  });
+
+  function renderAlbum() {
+    if (!albumWin) return;
+    if (albumWin.win.closed) {
+      albumWin = null;
+      return;
+    }
+    inDoc(albumWin.win.document, fillAlbum);
+  }
+
+  function fillAlbum() {
+    const { figures, go, state, queue, history, rosterBox } = albumWin;
+    const figure = (name, value, note, ...more) => el('div', { className: 'figure' }, el('h2', { textContent: name }), el('b', { textContent: value }), el('small', { textContent: note }), ...more);
+    const n = (v) => v.toLocaleString('hu');
+    if (!me?.book) {
+      swap(figures, para(!me ? 'Várok a bejelentkezésre a játékban…' : me.level < 10 ? 'Az albumot a 10. szinten kapod meg.' : 'Nyisd meg az albumodat a játékban, hogy lássam, mi hiányzik.', 'warn'));
+      return;
+    }
+    restoreRoster();
+    const listed = roster?.host === host;
+    const unseen = listed ? rosterTargets().filter((t) => t.p.listed) : [];
+    const choices = autoChoices();
+    const fights = albumFights();
+    const today = fights.filter((f) => new Date(f.t).toDateString() === new Date().toDateString());
+    const sum = (list, key) => list.reduce((total, f) => total + f[key], 0);
+    const count = albumCount();
+    const seenCount = Object.keys(players).length;
+    const bar = el('progress', { max: ALBUM_TOTAL });
+    bar.setAttribute('value', count); // tulajdonságként nem látszana a változás a swap() összevetésében
+    swap(figures,
+      figure('Albumod', `${n(count)} / ${n(ALBUM_TOTAL)}`, share(count / ALBUM_TOTAL), bar),
+      figure('Játékos a listában', listed ? n(roster.players.size) : '–', listed ? `${n(rosterRank.rows.length)} játékoson van új tárgy a ${me.level + ui.listLevel}. szintig` : rosterBusy ? 'töltöm…' : 'nincs lista ehhez a szerverhez'),
+      figure('Megnéztem', n(seenCount), `${choices.length} megverhető, és van rajta új tárgy`),
+      figure('Ma bejött', `+${n(sum(today, 'g'))}`, `${today.filter((f) => f.w).length}/${today.length} győzelem, ${sum(today, 'm')} gomba`),
+      figure('Gombád', me.mush === undefined ? '–' : n(me.mush), auto.on && ui.autoMush ? `ebből ${auto.mush}/${ui.autoMush} elköltve` : ui.autoMush ? `ebből ${ui.autoMush} mehet támadásra` : 'nem költ belőle'));
+
+    const running = auto.on || auto.pending;
+    [go.textContent, go.className] = running ? ['Leállítás', 'stop'] : ['Automata indítása', 'go'];
+    const free = autoWait() ? `ingyen ${mins(autoWait() / 1000)} múlva` : 'most ingyen támadhatsz';
+    const problem = auto.note || (running ? '' : autoBlocker());
+    [state.textContent, state.className] = problem ? [problem, 'warn'] : running ? [`${autoStatus()}. Következő ingyenes: ${autoWait() ? mins(autoWait() / 1000) : 'most'}.`, 'good'] : [`Áll. Kézzel: ${free}.`, 'dim'];
+
+    // A gombok akkor is a mostani adatokkal dolgoznak, ha a sor közben nem rajzolódott újra.
+    const act = (text, title, job) => {
+      const button = el('button', { textContent: text, title });
+      if (auto.busy) button.setAttribute('disabled', '');
+      button.addEventListener('click', () => albumManual(job));
+      return el('td', {}, button);
+    };
+    const paid = autoWait() > 0;
+    const rows = albumQueue(QUEUE_SHOWN);
+    const attack = (id) => async () => {
+      const find = () => autoChoices().find((x) => x.id === id);
+      const t = find();
+      if (t && Date.now() - t.p.t > AUTO_FRESH && !(await autoLook(t))) return;
+      const now = find(); // friss adatokkal is megfelel-e még
+      if (now) await autoAttack(now);
+      else autoLog('Közben átöltözött, már nem jó célpont.', 'dim');
+    };
+    swap(queue, el('h3', { textContent: `Következő támadások${rows.length ? `: +${rows.reduce((total, t) => total + t.miss.length, 0)} új tárgy, ha mind sikerül` : ''}` }),
+      rows.length ? tableOf(['Játékos', 'Szint', 'Új tárgy', 'Esély', 'Várható', ''], rows.map((t, i) => el('tr', { className: i ? '' : 'next', title: kindsOf(t.miss) }, nameCell(t.p.n), el('td', { textContent: t.p.l }),
+        el('td', { className: 'new', textContent: `+${t.miss.length}` }), el('td', { className: tone(t.chance), textContent: pct(t.chance) }), el('td', { textContent: t.value.toFixed(1).replace('.', ',') }),
+        act(paid ? '1 gomba' : 'Támadás', paid ? 'Az ingyenes támadásig még várni kell, most 1 gombába kerül' : 'Ingyenes', attack(t.id)))))
+        : para('Még nincs megnézett, legyőzhető célpont. Az automata magától keres, vagy nyomd meg a „Keresés támadás nélkül” gombot.', 'dim'),
+      ...(unseen.length ? [el('h3', { textContent: 'Megnézésre vár: esélyt csak utána tudok számolni' }), tableOf(['Játékos', 'Szint', 'Új tárgy', ''], unseen.slice(0, 5).map((t) => el('tr', { title: kindsOf(t.miss) }, nameCell(t.p.n),
+        el('td', { textContent: t.p.l }), el('td', { className: 'new', textContent: `+${t.miss.length}` }), act('Megnézem', 'Lekéri a profilját', () => autoLook(t)))))] : []));
+
+    const clock = (t) => new Date(t).toLocaleString('hu', new Date(t).toDateString() === new Date().toDateString() ? { hour: '2-digit', minute: '2-digit' } : { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    swap(history, el('h3', { textContent: 'Eddigi támadások' }), fights.length ? tableOf(['Mikor', 'Játékos', 'Bejött', 'Mi jött', 'Ár'], fights.slice(0, HISTORY_SHOWN).map((f) => el('tr', { title: `${f.l}. szint, ${pct(f.c)} esély volt` }, el('td', { textContent: clock(f.t) }), el('td', { className: 'name', textContent: f.n }),
+      el('td', { className: f.w ? 'new' : 'bad', textContent: f.w ? `+${f.g}` : 'vereség' }), el('td', { className: 'kinds', textContent: f.k || '–' }), el('td', { className: 'dim', textContent: f.m ? '1 gomba' : 'ingyenes' }))))
+      : para('Itt látod majd, melyik támadás mennyi új tárgyat hozott.', 'dim'));
+    renderRoster(rosterBox);
+  }
 
   // ---------- Külön ablak a részletekhez ----------
   const HELPER_CSS = `
@@ -4512,7 +4925,7 @@
     .new, .good { color: #8fe06a; } .new { font-weight: 700; } .mid, .warn { color: #ffc65c; } .bad { color: #ff8d7a; } .dim { color: #b7a585; }
     [hidden] { display: none !important; }
   `;
-  let helper = null; // { win, top, parts, planFor, roster, auto }
+  let helper = null; // { win, top, parts, planFor }
 
   function openHelper() {
     const win = window.open('', 'sfSeged', 'popup,width=960,height=900');
@@ -4557,7 +4970,7 @@
   });
   // A visszaszámlálások frissítése
   setInterval(() => {
-    if (me && (ui.open || (helper && !helper.win.closed))) scheduleRender();
+    if (me && (ui.open || helper || albumWin)) scheduleRender();
   }, 15000);
 
   const items = (texts) => el('ul', {}, ...texts.map((t) => el('li', { textContent: t })));
@@ -4578,7 +4991,7 @@
       swap(helper.top, el('b', { textContent: 'Várok a bejelentkezésre a játékban…' }));
       return;
     }
-    const { all, plan, dungeonList } = o;
+    const { plan, dungeonList } = o;
     swap(helper.top, el('b', { textContent: me.name }),
       ...[`${me.level}. szint${myFighter ? ` ${CLASSES[myFighter.cls].name.toLowerCase()}` : ''}`, me.mush === undefined ? null : `${me.mush} gomba`,
         me.gold === undefined ? null : `${me.gold.toLocaleString('hu')} arany`, me.thirst === undefined ? null : `${me.thirst} kalandvágy`,
@@ -4594,7 +5007,6 @@
     const details = {
       exped: () => renderExpedition(put), event: () => renderEvents(put, dungeonList, plan), spend: () => renderSpending(put, dungeonList, plan), stat: () => renderGold(put, dungeonList),
       gear: () => renderGear(put, dungeonList), daily: () => renderDaily(parts.daily.content), start: () => renderStart(put),
-      target: () => renderTargets(put, all), roster: () => renderRoster(parts.roster.content), auto: () => renderAuto(parts.auto.content),
       dungeon: () => renderDungeons(put, dungeonList), team: () => renderTeam(put), pets: () => renderPets(put), hell: () => renderHell(put),
       upgrade: () => renderUpgrade(put), fort: () => renderFort(put), guide: () => renderGuide(put, dungeonList), plan: () => renderPlan(put, plan), vip: () => renderVip(put, plan),
       cls: () => put('cls', items(CLASS_ADVICE), para('Saját szimuláció alapján, nem hivatalos rangsor.', 'dim')),
@@ -4627,14 +5039,6 @@
         el('td', { textContent: d.boss ? d.boss[0] : 'Saját tükörképed' }), el('td', { textContent: d.boss?.[2] ?? '–' }), el('td', { className: tone(d.chance), textContent: d.boss ? pct(d.chance) : '–' }))))
         : para(dungeonList.length ? 'Most mindegyik nyitott kazamatád túl erős.' : 'Nyisd meg a kazamatákat a játékban.'),
       para('Szimulált harcokból számolt becslés, néhány százalékot tévedhet.', 'dim'));
-  }
-
-  function renderTargets(put, all) {
-    const rows = targetRows(all, 10);
-    const foes = arenaFoes();
-    put('target', ...(foes.length ? [tableOf(['Aréna most', ...HEADS.slice(1)], rowsOf(foes))] : []),
-      rows.length ? tableOf(HEADS, rows) : para('Nincs a szűrőnek megfelelő célpont. Nézz meg játékosokat a Dicsőségcsarnokban.'),
-      para('A névre kattintva kimásolod, és a Dicsőségcsarnok keresőjébe illesztheted. A szűrőt a játékon lévő ablakban állíthatod.', 'dim'));
   }
 
   /** Amire ma gombát érdemes költeni: [[mi, hány gomba], …] */

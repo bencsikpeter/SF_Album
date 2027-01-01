@@ -185,7 +185,7 @@
   }
 
   /** A mostani tisztás egyik választása. */
-  function expChoice(x, i, runs = 1500) {
+  function expChoice(x, i, runs = 500) {
     const [id, shown] = x.roads[i];
     const left = Math.max(1, 11 - x.floor);
     const gold = expMode() === 'gold';
@@ -210,8 +210,14 @@
     const x = JSON.parse(JSON.stringify(me.exp));
     const of = JSON.stringify(x.roads); // az előző tisztás tanácsát ne mutassuk
     const sig = JSON.stringify([x.sim, x.roads, x.floor, x.target, expMode()]);
-    const parts = x.roads.map((_, i) => later(`exp${i}`, sig, () => ({ of, row: expChoice(x, i) })));
-    return parts.every((p) => p?.of === of) ? parts.map((p) => p.row).sort((a, b) => b.value - a.value) : null;
+    // Választásonként háromszor 500 végigjátszás, a három rész átlagából.
+    const rows = x.roads.map((_, i) => {
+      const parts = [0, 1, 2].map((part) => later(`exp${i}/${part}`, sig, () => ({ of, row: expChoice(x, i) }), true));
+      if (!parts.every((p) => p?.of === of)) return null;
+      const mean = (key) => parts.reduce((sum, p) => sum + p.row[key], 0) / parts.length;
+      return { ...parts[0].row, hero: mean('hero'), three: mean('three'), chests: mean('chests'), value: mean('value') };
+    });
+    return rows.every(Boolean) ? rows.sort((a, b) => b.value - a.value) : null;
   }
 
   /** A felkínált expedíciók sorrendben: besorolás, azonosnál a rövidebb. */

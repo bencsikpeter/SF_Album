@@ -22,13 +22,13 @@
       background: rgb(12 8 4 / .28); text-shadow: 0 1px 2px #000, 0 0 5px #000; pointer-events: none; transition: background .15s;
       contain: layout style; will-change: transform; } /* külön réteg: a játék minden képkockájánál ne kelljen újrarajzolni */
     .box:hover { background: rgb(20 14 8 / .92); }
-    .box header, .box li, .box summary, .box button, .box select, .box .album[open], .box .last { pointer-events: auto; }
+    .box header, .box li, .box button, .box .album, .box .last { pointer-events: auto; }
     .box.closed { width: auto; background: none; }
     header { display: flex; gap: 6px; align-items: center; padding: 6px 10px 2px; cursor: move; user-select: none; touch-action: none; }
     header b { flex: 1; font-weight: 600; opacity: .75; }
     header button { opacity: 0; transition: opacity .15s; } .box:hover header button, header button:focus-visible, .closed header button.toggle { opacity: 1; }
-    .closed header b, .closed header .open, .closed .body { display: none; }
-    button, select { font: inherit; font-size: 12px; color: inherit; background: #553d20; border: 1px solid #a57c3b; border-radius: 4px; padding: 1px 7px; cursor: pointer; text-shadow: none; }
+    .closed header b, .closed header .open, .closed header .big, .closed .body { display: none; }
+    button { font: inherit; font-size: 12px; color: inherit; background: #553d20; border: 1px solid #a57c3b; border-radius: 4px; padding: 1px 7px; cursor: pointer; text-shadow: none; }
     .body { padding: 0 10px 8px; }
     .auto { padding: 3px 0 5px; color: #ffc65c; } .auto div { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
     .auto small { display: block; font-size: 12px; } .auto .start { width: 100%; padding: 4px 8px; font-size: 13px; font-weight: 600; color: #fff; background: #3f6b2a; border-color: #8fe06a; }
@@ -39,17 +39,11 @@
     .tasks .soon::before { background: #ffc65c; } .tasks .tip::before { background: #9a8a70; } .tasks .soon, .tasks .tip { opacity: .8; } .tasks .more::before { display: none; }
     .tasks .more { opacity: .65; font-size: 12px; } .why { display: block; font-size: 12px; opacity: .85; }
     .last, .hint { margin-top: 4px; }
-    .album { margin-top: 4px; } .album summary { cursor: pointer; opacity: .85; list-style: none; } .album summary::before { content: '▸ '; } .album[open] summary::before { content: '▾ '; }
-    .filters { display: flex; gap: 6px; padding: 6px 0; } .filters select { flex: 1; min-width: 0; }
-    .list { max-height: 40vh; overflow: auto; }
-    table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th { text-align: right; font-weight: 600; opacity: .7; } th, td { padding: 2px 4px; } td { text-align: right; }
-    th:first-child, td:first-child { text-align: left; }
-    td.name { cursor: copy; max-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .album { margin-top: 4px; cursor: pointer; opacity: .85; } .album:hover { text-decoration: underline; }
     .new { color: #8fe06a; font-weight: 700; } .good { color: #8fe06a; } .mid, .warn { color: #ffc65c; } .bad { color: #ff8d7a; } .dim { opacity: .7; }
     [hidden] { display: none !important; }
   `;
-  let box, title, toggle, autoLine, tasks, last, hint, album, albumTop, list;
+  let box, title, toggle, autoLine, loading, tasks, last, hint, album;
 
   function select(options, value, onChange) {
     const s = el('select');
@@ -95,32 +89,18 @@
     title = el('b');
     const open = el('button', { className: 'open', textContent: 'Részletek', title: 'Minden számítás külön ablakban' });
     open.addEventListener('click', openHelper);
+    const big = el('button', { className: 'big', textContent: 'Album', title: 'Album ablak: célpontok, eredmények, automata' });
+    big.addEventListener('click', openAlbum);
     toggle = el('button', { className: 'toggle' });
-    const header = el('header', {}, title, open, toggle);
+    const header = el('header', {}, title, big, open, toggle);
     autoLine = el('div', { className: 'auto' });
+    loading = el('small', { className: 'dim', title: 'Csak egyszer kell. Utána a képernyők letöltés nélkül nyílnak meg.' });
     tasks = el('ul', { className: 'tasks' });
     last = el('div', { className: 'last' });
     hint = el('div', { className: 'hint warn' });
-    albumTop = el('summary');
-    list = el('div', { className: 'list' });
-    const rosterButton = el('button', { textContent: 'Szerverlista letöltése', title: 'A legjobb célpontok a Részletek ablakban jelennek meg' });
-    rosterButton.addEventListener('click', () => {
-      ui.cards = { ...ui.cards, roster: true };
-      if (!helper || helper.win.closed) openHelper();
-      if (me) downloadRoster();
-    });
-    album = el('details', { className: 'album', open: Boolean(ui.album) }, albumTop,
-      el('div', { className: 'filters' },
-        uiSelect('chance', [[0, 'Bármilyen esély'], [50, 'Legalább 50%'], [75, 'Legalább 75%'], [90, 'Legalább 90%']]),
-        uiSelect('level', [[0, 'Bármilyen szint'], [1, 'Max. az én szintem'], [3, 'Max. +2 szint'], [6, 'Max. +5 szint']])),
-      list, rosterButton);
-    album.addEventListener('toggle', () => {
-      if (ui.album === album.open) return;
-      ui.album = album.open;
-      store('ui', ui);
-      render();
-    });
-    box = el('div', { className: 'box' }, header, el('div', { className: 'body' }, autoLine, tasks, last, hint, album));
+    album = el('div', { className: 'album', title: 'Kattints az Album ablakhoz' });
+    album.addEventListener('click', openAlbum);
+    box = el('div', { className: 'box' }, header, el('div', { className: 'body' }, autoLine, loading, tasks, last, hint, album));
     root.append(el('style', { textContent: CSS }), box);
 
     toggle.addEventListener('click', () => {
@@ -159,10 +139,6 @@
   }
 
   const tone = (v) => (v === null || v === undefined ? '' : v >= 0.7 ? 'good' : v >= 0.3 ? 'mid' : 'bad');
-  const age = (t) => {
-    const min = Math.floor((Date.now() - t) / 60000);
-    return min < 60 ? `${min} p` : min < 1440 ? `${Math.floor(min / 60)} ó` : `${Math.floor(min / 1440)} n`;
-  };
   const tableOf = (heads, rows) => el('table', {}, el('tr', {}, ...heads.map((t) => el('th', { textContent: t }))), ...rows);
 
   // Vágólapra másol, és ezt láthatóan jelzi is.
@@ -189,30 +165,11 @@
     return { id, p, miss: missingOf(p), chance: chanceOf(`p${host}/${id}`, p.f, p.t) };
   });
 
-  const targetFits = ({ p, chance }) => (!ui.chance || (chance ?? -1) * 100 >= ui.chance) && (!ui.level || p.l <= me.level + ui.level - 1);
-  const targetRows = (all, limit) => rowsOf(all.filter(targetFits).slice(0, limit));
   const nameCell = (text) => {
     const cell = el('td', { className: 'name', textContent: text, title: 'Kattints a név másolásához' });
     cell.addEventListener('click', () => copyName(cell, text));
     return cell;
   };
-  /** Játékosok táblázatsorai; short: csak név, új tárgy, esély, szint. */
-  function rowsOf(entries, short = false) {
-    return entries.map(({ p, miss, chance }) => {
-        const name = el('td', {
-          className: 'name', textContent: (p.x ? '✗ ' : '') + p.n,
-          title: `Kattints a név másolásához${p.g ? `\nKlán: ${p.g}` : ''}${p.x ? '\nLegutóbb kikaptál tőle' : ''}`,
-        });
-        name.addEventListener('click', () => copyName(name, p.n));
-        return el('tr', {}, name,
-          el('td', { className: 'new', textContent: miss.length, title: miss.map((pos) => typeByPos.get(pos)).join(', ') }),
-          el('td', { className: tone(chance), textContent: chanceText(p, chance), title: whyNoChance(p) }),
-          el('td', { textContent: p.l }),
-          ...(short ? [] : [el('td', { textContent: p.r || '–' }), el('td', { textContent: age(p.t) })]));
-      });
-  }
-
-  const HEADS = ['Név', 'Új', 'Esély', 'Szint', 'Hely', 'Kora'];
   const HUD_TASKS = 5; // ennyi teendő látszik egyszerre a játékon
   const HUD_LAST = 120000; // eddig látszik a legutóbb megnézett játékos
 
@@ -236,6 +193,15 @@
     const o = overview();
     renderHud(o);
     renderHelper(o);
+    safeAlbum();
+  }
+
+  function safeAlbum() {
+    try {
+      renderAlbum();
+    } catch (e) {
+      console.warn('[SF Album] hiba az Album ablakban', e);
+    }
   }
 
   function renderHud(o) {
@@ -249,6 +215,8 @@
     autoLine.hidden = !me || (me.level < 10 && !me.book);
     if (auto.on || auto.pending) swap(autoLine, el('div', {}, el('span', { textContent: autoStatus() }), autoStopButton()), ...(auto.note ? [el('small', { textContent: auto.note })] : []));
     else swap(autoLine, autoStartButton(), ...(auto.note ? [el('small', { textContent: auto.note })] : []));
+    loading.hidden = assets.left < 50;
+    loading.textContent = `Képek letöltése: ${Math.floor(100 * (1 - assets.left / (assets.total || 1)))}%`;
     const seen = me && players[lastSeen];
     last.hidden = !seen || Date.now() - seen.t > HUD_LAST;
     album.hidden = !me?.book;
@@ -284,23 +252,23 @@
         el('span', { className: miss.length ? 'new' : 'dim', textContent: miss.length ? `${miss.length} új tárgy` : 'nincs új tárgy' }));
     }
 
-    const best = o.all.find((t) => t.chance >= 0.5);
-    albumTop.textContent = `Album: ${owned.size}${best ? ` · ${best.p.n} (${best.miss.length} új)` : ''}`;
-    if (ui.album) {
-      const foes = arenaFoes();
-      const rowsShown = rowsOf(o.all.filter(targetFits).slice(0, 50), true);
-      swap(list, ...(foes.length ? [tableOf(['Aréna most', 'Új', 'Esély', 'Szint'], rowsOf(foes, true))] : []),
-        rowsShown.length ? tableOf(HEADS.slice(0, 4), rowsShown)
-          : el('div', { className: 'dim', textContent: Object.keys(players).length ? 'Nincs a szűrőnek megfelelő játékos.' : 'Nézz meg játékosokat a Dicsőségcsarnokban.' }));
-    }
+    const best = autoChoices()[0];
+    album.textContent = `Album: ${albumCount()}${best ? ` · ${best.p.n} (+${best.miss.length})` : ''}`;
   }
 
   let pending = false;
-  function scheduleRender() {
+  /** Újrarajzolás, amikor a játéknak nincs dolga; ablakonként külön lépésben, hogy egyik se tartsa fel. */
+  function scheduleRender(within = 1000) {
     if (pending) return;
     pending = true;
-    setTimeout(() => {
+    setTimeout(() => whenIdle(() => {
       pending = false;
-      render();
-    }, 50);
+      const o = box && overview();
+      if (!box) return;
+      renderHud(o);
+      whenIdle(() => {
+        renderHelper(o);
+        whenIdle(safeAlbum, 500);
+      }, 500);
+    }, within), 50);
   }

@@ -3,7 +3,7 @@
   // Csak a felhasználó kattintására töltődik le, a hof-cache.marenga.dev oldalról; a játékszerver felé nem megy kérés.
   const LIST_SITE = 'https://hof-cache.marenga.dev/';
   const LIST_CACHE = 'sfalbum-lista';
-  const LIST_SHOWN = 20;
+  const LIST_SHOWN = 40;
   const MIN_CHANCE = 0.3; // akit megnéztél, és ennél kisebb az esélyed, az kimarad
   const LIST_TYPES = { Weapon: 1, Shield: 2, BreastPlate: 3, FootWear: 4, Gloves: 5, Hat: 6, Belt: 7, Amulet: 8, Ring: 9, Talisman: 10 };
   const LIST_CLASSES = { Warrior: 0, Mage: 1, Scout: 2 };
@@ -194,7 +194,7 @@
       if (chosen) rosterJob(async (forHost) => useRoster(await chosen.arrayBuffer(), forHost, true));
       file.value = '';
     });
-    const button = el('button', { textContent: 'Lista letöltése' });
+    const button = el('button', { textContent: 'Lista frissítése' });
     button.addEventListener('click', downloadRoster);
     const level = select([[0, 'Max. az én szintem'], [2, 'Max. +2 szint'], [5, 'Max. +5 szint'], [10, 'Max. +10 szint']], ui.listLevel, (v) => {
       ui.listLevel = Number(v);
@@ -202,7 +202,7 @@
     });
     const link = el('a', { textContent: 'Lista kézi letöltése', target: '_blank', rel: 'noreferrer' });
     return {
-      button, link, results: el('div'),
+      button, link, state: el('span'),
       bar: el('div', { className: 'bar' }, button, level),
       manual: el('details', {}, el('summary', { textContent: 'Nem megy a letöltés?' }),
         el('p', {}, link, ', aztán válaszd ki a fájlt: ', file),
@@ -211,25 +211,17 @@
   }
 
   function renderRoster(content) {
-    if (!helper.roster) {
+    if (!albumWin.roster) {
       const c = buildRosterControls();
-      helper.roster = c;
-      content.replaceChildren(c.bar, c.results, c.manual);
+      albumWin.roster = c;
+      c.bar.append(c.state);
+      content.replaceChildren(c.bar, c.manual);
     }
-    restoreRoster();
-    const c = helper.roster;
+    const c = albumWin.roster;
     c.button.disabled = rosterBusy;
     c.link.href = `${LIST_SITE}${listIdent()}.zhof`;
-    const nodes = rosterMsg[0] ? [para(...rosterMsg)] : [];
-    if (roster?.host === host) {
-      const hours = (Date.now() - roster.time) / 3600000;
-      nodes.push(para(`${roster.players.size.toLocaleString('hu')} játékos, a lista kora: ${age(roster.time)}.${hours > 48 ? ' Ez már régi, tölts le frisset.' : ''}`, hours > 48 ? 'warn' : 'dim'));
-      if (!me.book) nodes.push(para('Nyisd meg egyszer az albumodat a játékban, mert addig minden tárgyat hiányzónak számolok.', 'warn'));
-      const rows = rosterTargets();
-      nodes.push(rows.length ? tableOf(HEADS, rowsOf(rows)) : para('Ezen a szinten nincs a listában olyan játékos, akinél új tárgyat találnál.'));
-      if (rows.length) nodes.push(para('Kattints a névre, keresd meg a Dicsőségcsarnokban, és nyisd meg a profilját: ekkor számolok esélyt.', 'dim'));
-    } else if (!rosterBusy && !rosterMsg[0]) {
-      nodes.push(para('Egy nyilvános, naponta frissülő listából kikeresem, kin van a legtöbb hiányzó tárgyad.'));
-    }
-    c.results.replaceChildren(...nodes);
+    const hours = roster?.host === host ? (Date.now() - roster.time) / 3600000 : 0;
+    [c.state.textContent, c.state.className] = rosterMsg[0] ? rosterMsg
+      : roster?.host !== host ? ['Nyilvános, naponta frissülő lista. Ha nincs a szerveredhez, a Dicsőségcsarnokból keresek.', 'dim']
+        : [`A lista ${hours < 48 ? `${Math.max(1, Math.round(hours))} órás` : `${Math.round(hours / 24)} napos, frissítsd`}.`, hours > 48 ? 'warn' : 'dim'];
   }

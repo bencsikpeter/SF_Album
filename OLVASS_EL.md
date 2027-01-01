@@ -14,7 +14,7 @@ npm start
 ```
 
 Az első indításkor parancsikon készül az asztalra. Egyfájlos exe: `npm run exe`, az eredmény az `asztali/kesz` mappában lesz.
-F2: Részletek, F3: kis ablak ki/be, F5: újratöltés, F11: teljes képernyő. A böngészőben gyűjtött adatokat nem látja.
+F2: Részletek, F4: Album, F3: kis ablak ki/be, F5: újratöltés, F11: teljes képernyő. A böngészőben gyűjtött adatokat nem látja.
 
 A böngészős változat:
 
@@ -42,12 +42,16 @@ szkript teljes tartalmának cseréje. Utána töltsd újra a játékot. Az össz
 - Névre kattintva a név a vágólapra kerül; a Dicsőségcsarnok keresőjébe illesztheted. **Hely:** ranglistás helyezés a megnézéskor.
 - „?” az esélynél: a profilt nyisd meg újra, vagy töltsd újra a játékot.
 
-**Automata albumtámadás:** a kis ablak „Album gyűjtése magától” gombja (a 10. szinttől) magától keres ellenfelet a
-szerverlistából vagy a Dicsőségcsarnokból, és kb. 10 percenként megtámadja azt, akitől a legtöbb új tárgy várható. Gombát nem
-költ. Karakterenként megjegyzi, hogy be van-e kapcsolva. Alapból ki van kapcsolva. Leáll a beállított számú támadás után,
-3 egymás utáni vereségnél és hibánál.
+**Album ablak (F4, vagy az „Album” gomb):** kiírja, hány játékos van a listában, hányon van neked új tárgy, kiket támadsz
+következőnek és mennyi új tárgy jön tőlük, és mit hoztak az eddigi támadások. Innen kézzel is támadhatsz: amíg az ingyenes
+támadásra várni kell, a gomb „1 gomba” feliratú.
 
-**Szerverlista:** a Részletek ablakban a **Lista letöltése** gomb megnézi, van-e a szerveredhez kész játékoslista
+**Automata albumtámadás:** a kis ablak „Album gyűjtése magától” gombja vagy az Album ablak (a 10. szinttől) magától keres
+ellenfelet a szerverlistából vagy a Dicsőségcsarnokból, és mindig azt támadja, akitől a legtöbb új tárgy várható: ingyen kb.
+10 percenként. Gombát csak a beállított keretig költ (alapból 0). Karakterenként megjegyzi, hogy be van-e kapcsolva. Alapból
+ki van kapcsolva. Leáll a beállított számú támadás után, 3 egymás utáni vereségnél és hibánál.
+
+**Szerverlista:** az Album ablakban a **Lista frissítése** gomb megnézi, van-e a szerveredhez kész játékoslista
 (hof-cache.marenga.dev), és ha van, letölti. Kiírja, kin van a legtöbb neked hiányzó tárgy. Az esélyhez nyisd meg az
 illető profilját. Új szerverhez eleinte nincs lista. Tampermonkeyval a listát kézzel kell letölteni és kiválasztani.
 

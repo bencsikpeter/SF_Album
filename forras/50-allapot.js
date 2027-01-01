@@ -65,7 +65,7 @@
     }
   };
 
-  const ui = Object.assign({ x: 12, y: 12, open: true, chance: 0, level: 0, listLevel: 0, autoChance: 80, autoNew: 1, autoMax: 10, album: false, cards: {} }, load('ui', {}));
+  const ui = Object.assign({ x: 12, y: 12, open: true, listLevel: 0, autoChance: 80, autoNew: 1, autoMax: 10, autoMush: 0, autoMushNew: 3, cards: {} }, load('ui', {}));
   let host = null;
   // { name, level, book (nyers) | null, extra: [pozíciók], raw: {save, equip, potions}, ... élő értékek }
   let me = null;
