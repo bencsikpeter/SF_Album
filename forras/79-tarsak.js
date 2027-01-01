@@ -70,10 +70,11 @@
     const target = fights.filter((f) => !f.solo && f.chance >= 0.01 && f.chance < 0.95).sort((a, b) => b.chance - a.chance)[0];
     if (!squad || !target) return null;
     const sig = JSON.stringify(squad) + target.id + target.floor;
-    const rows = later(`tars${host}`, sig, () => MATES.concat('Te').map((name, i) => {
+    const parts = MATES.concat('Te').map((name, i) => later(`tars${host}/${i}`, sig, () => {
       const better = squad.map((f, k) => (k === i ? { ...f, attrs: f.attrs.map((v) => Math.round(v * 1.15)), hp: Math.round(f.hp * 1.15) } : f));
-      return { name, i, chance: gauntlet(better, target.enemy, 1500) };
-    }).sort((a, b) => b.chance - a.chance));
+      return { name, i, chance: gauntlet(better, target.enemy, 600) };
+    }));
+    const rows = parts.every(Boolean) ? parts.sort((a, b) => b.chance - a.chance) : null;
     return rows ? { target, rows } : null;
   }
 

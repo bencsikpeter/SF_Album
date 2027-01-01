@@ -43,7 +43,7 @@
     .new { color: #8fe06a; font-weight: 700; } .good { color: #8fe06a; } .mid, .warn { color: #ffc65c; } .bad { color: #ff8d7a; } .dim { opacity: .7; }
     [hidden] { display: none !important; }
   `;
-  let box, title, toggle, autoLine, tasks, last, hint, album;
+  let box, title, toggle, autoLine, loading, tasks, last, hint, album;
 
   function select(options, value, onChange) {
     const s = el('select');
@@ -94,12 +94,13 @@
     toggle = el('button', { className: 'toggle' });
     const header = el('header', {}, title, big, open, toggle);
     autoLine = el('div', { className: 'auto' });
+    loading = el('small', { className: 'dim', title: 'Csak egyszer kell. Utána a képernyők letöltés nélkül nyílnak meg.' });
     tasks = el('ul', { className: 'tasks' });
     last = el('div', { className: 'last' });
     hint = el('div', { className: 'hint warn' });
     album = el('div', { className: 'album', title: 'Kattints az Album ablakhoz' });
     album.addEventListener('click', openAlbum);
-    box = el('div', { className: 'box' }, header, el('div', { className: 'body' }, autoLine, tasks, last, hint, album));
+    box = el('div', { className: 'box' }, header, el('div', { className: 'body' }, autoLine, loading, tasks, last, hint, album));
     root.append(el('style', { textContent: CSS }), box);
 
     toggle.addEventListener('click', () => {
@@ -192,6 +193,10 @@
     const o = overview();
     renderHud(o);
     renderHelper(o);
+    safeAlbum();
+  }
+
+  function safeAlbum() {
     try {
       renderAlbum();
     } catch (e) {
@@ -210,6 +215,8 @@
     autoLine.hidden = !me || (me.level < 10 && !me.book);
     if (auto.on || auto.pending) swap(autoLine, el('div', {}, el('span', { textContent: autoStatus() }), autoStopButton()), ...(auto.note ? [el('small', { textContent: auto.note })] : []));
     else swap(autoLine, autoStartButton(), ...(auto.note ? [el('small', { textContent: auto.note })] : []));
+    loading.hidden = assets.left < 50;
+    loading.textContent = `Képek letöltése: ${Math.floor(100 * (1 - assets.left / (assets.total || 1)))}%`;
     const seen = me && players[lastSeen];
     last.hidden = !seen || Date.now() - seen.t > HUD_LAST;
     album.hidden = !me?.book;
@@ -250,11 +257,18 @@
   }
 
   let pending = false;
-  function scheduleRender() {
+  /** Újrarajzolás, amikor a játéknak nincs dolga; ablakonként külön lépésben, hogy egyik se tartsa fel. */
+  function scheduleRender(within = 1000) {
     if (pending) return;
     pending = true;
-    setTimeout(() => {
+    setTimeout(() => whenIdle(() => {
       pending = false;
-      render();
-    }, 50);
+      const o = box && overview();
+      if (!box) return;
+      renderHud(o);
+      whenIdle(() => {
+        renderHelper(o);
+        whenIdle(safeAlbum, 500);
+      }, 500);
+    }, within), 50);
   }

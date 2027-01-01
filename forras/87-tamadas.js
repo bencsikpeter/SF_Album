@@ -12,14 +12,16 @@
   const AUTO_HISTORY = 300; // ennyi támadás eredményét őrzi meg karakterenként
   const AUTO_ENOUGH = 7; // ennyi várható új tárgynál nem keres tovább
   const HOF_PAGE = 51; // ennyi játékos van a Dicsőségcsarnok egy lekért oldalán
-  const AUTO_PAUSE = 1500; // szünet két kérés között
+  const AUTO_PAUSE = 1500; // szünet két kérés között; lassú szervernél a kérés idejének háromszorosa
+  const AUTO_QUIET = 20000; // keresni csak akkor keres, ha ennyi ideje nem nyúltál a játékhoz
+  const AUTO_QUIET_FIGHT = 5000; // támadás előtt ennyi szünetet vár meg, de legfeljebb 3 percig
   const AUTO_FRESH = 3600000; // ennél régebben látott ellenfelet támadás előtt újra megnéz
   const AUTO_IDLE = 3 * 60000; // ha egy körben nem volt támadás, ennyit vár a következőig
   const AUTO_IDLE_PAID = 20000; // gombás keretnél ennyit, ha van még kit megnézni
   const AUTO_LIMIT = 2 * 60000; // ha a szerver szerint túl sok a kérés, ennyit vár
   const AUTO_BUSY = ['too many request', 'cannot do this right now2'];
   const AUTO_LOSSES = 3; // ennyi egymás utáni vereségnél leáll
-  const auto = { on: false, pending: false, busy: false, who: '', checked: '', resume: null, note: '', looks: 0, nextAt: 0, fights: 0, wins: 0, items: 0, losses: 0, mush: 0, restUntil: 0, manual: false, prep: false, prepared: -1, log: [], skip: new Set(), hof: null };
+  const auto = { on: false, pending: false, busy: false, who: '', checked: '', resume: null, note: '', looks: 0, nextAt: 0, fights: 0, wins: 0, items: 0, losses: 0, mush: 0, restUntil: 0, manual: false, prep: false, prepared: -1, waiting: false, took: 0, log: [], skip: new Set(), hof: null };
   const pause = (ms) => new Promise((r) => { setTimeout(r, ms); });
 
   function autoLog(text, className = '') {
@@ -96,8 +98,10 @@
     const { hof } = auto;
     const page = hofPage();
     if (page === null) return false;
+    if (!auto.manual) await gameQuiet(AUTO_QUIET);
+    if (!autoLive()) return false;
     const data = await sendGame('PlayerGetHallOfFame', `${26 + HOF_PAGE * page}//25/25`);
-    await pause(AUTO_PAUSE);
+    await pause(Math.max(AUTO_PAUSE, auto.took * 3));
     if (autoLimited(data)) return false;
     if ('error' in data) throw new Error(`a ranglistára ezt válaszolta a játék: ${data.error}`);
     if (num(data.maxrank)) hof.last = Math.floor((num(data.maxrank) - 1) / HOF_PAGE);
@@ -149,7 +153,9 @@
     const url = new URL(gameRequest.url);
     url.searchParams.set('req', req);
     url.searchParams.set('params', btoa(String.fromCharCode(...new TextEncoder().encode(params))).replace(/\+/g, '-').replace(/\//g, '_'));
+    const sent = performance.now();
     const response = await gameFetch(url.href, { headers: gameRequest.headers, credentials: gameRequest.credentials });
+    auto.took = performance.now() - sent;
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const text = await response.text();
     safeHandle(url.href, text);
@@ -166,9 +172,11 @@
 
   /** Újra megnézi a profilt, és megvárja, amíg az új esély elkészül. Hamis, ha nem sikerült. */
   async function autoLook(t) {
+    if (!auto.manual) await gameQuiet(AUTO_QUIET);
+    if (!autoLive()) return false;
     const from = Date.now();
     const data = await sendGame('PlayerLookAt', t.p.n);
-    await pause(AUTO_PAUSE);
+    await pause(Math.max(AUTO_PAUSE, auto.took * 3));
     if (autoLimited(data)) return false;
     auto.looks++;
     auto.skip.add(t.p.n); // ebben a menetben nem nézzük meg újra
@@ -239,6 +247,8 @@
 
   /** Egy támadás. Ha le kell várni az ingyeneset, 1 gombába kerül; az automata ezt csak a keretéből teheti meg. */
   async function autoAttack(t) {
+    if (!auto.manual) await gameQuiet(AUTO_QUIET_FIGHT, 180000); // az ár csak ezután dől el: közben te is támadhattál
+    if (!autoLive()) return;
     const paid = autoWait() > 0;
     if (paid && !auto.manual && !autoPays()) return; // közben kézzel támadtál
     if (paid && !(me.mush > 0)) return autoFail('nincs gombád, várd meg az ingyenes támadást.');
@@ -354,7 +364,7 @@
 
   const autoStatus = () => {
     if (auto.pending) return 'Album: indulásra vár';
-    const now = auto.busy ? `keresek${auto.looks ? ` (${auto.looks})` : ''}` : auto.restUntil > Date.now() ? `pihen ${mins((auto.restUntil - Date.now()) / 1000)}` : autoWait() && !autoPays() ? mins(autoWait() / 1000) : 'mindjárt';
+    const now = auto.waiting ? 'megvárom, amíg játszol' : auto.busy ? `keresek${auto.looks ? ` (${auto.looks})` : ''}` : auto.restUntil > Date.now() ? `pihen ${mins((auto.restUntil - Date.now()) / 1000)}` : autoWait() && !autoPays() ? mins(autoWait() / 1000) : 'mindjárt';
     return `Album ${auto.fights}/${ui.autoMax}${auto.items ? `, +${auto.items} tárgy` : ''}${auto.mush ? `, ${auto.mush} gomba` : ''}: ${now}`;
   };
   function autoHaltByUser() {

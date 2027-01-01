@@ -15,6 +15,7 @@ const PANELS = {
 const INSIDE = ['sfgame.net', 'playa-games.com', 'steamcommunity.com', 'steampowered.com', 'accounts.google.com'];
 
 app.setAppUserModelId(APP_ID); // ettől lesz saját ikonja a tálcán
+app.commandLine.appendSwitch('disk-cache-size', String(2000 * 1024 ** 2)); // itt maradnak meg a játék előre letöltött képei (2 GB a legtöbb, amit a Chromium elfogad)
 app.commandLine.appendSwitch('force_high_performance_gpu'); // ha két videokártya van, a játék az erősebbet kapja
 
 const hostIn = (url, hosts) => {
@@ -168,6 +169,7 @@ function createGame() {
       backgroundThrottling: false, // a visszaszámlálás lekicsinyítve is pontos marad
     },
   });
+  game.webContents.on('input-event', (_event, input) => { if (input.type === 'mouseUp') startClick(); });
   rememberBounds(game, 'jatek');
   const fullscreen = (on) => {
     game.setMenuBarVisibility(!on); // a billentyűk rejtett menüvel is működnek
@@ -243,10 +245,92 @@ function buildMenu() {
 // A hatter.js a böngésző kiegészítő-felületére iratkozik fel; itt ezt a pár sort pótoljuk, hogy változtatás nélkül használhassuk.
 let download = null;
 globalThis.browser = { runtime: { onMessage: { addListener: (listener) => { download = listener; } } } };
+ipcMain.handle('gyorsitotar', () => session.defaultSession.getCacheSize());
 ipcMain.handle('lista', (event, message) => {
   if (!hostIn(event.senderFrame?.url, ['sfgame.net'])) throw new Error('ismeretlen küldő');
   return download({ ident: String(message?.ident), known: Number(message?.known) || 0 });
 });
+
+// ---------- Gyors kérések ----------
+// A böngésző a saját (pg-) fejléces kérések elé előkérést küldene, ami megduplázza a várakozást. Ezért az oldal átadja a fejléceket,
+// és itt kerülnek rá ugyanarra a kérésre. Csak a játékszerver cmd.php címére és csak pg- fejlécre működik.
+const GAME_REQUEST = /^https:\/\/[^/]+\.sfgame\.[a-z]+\/cmd\.php\?/i;
+const waitingHeaders = new Map(); // cím -> [[név, érték], …]
+ipcMain.on('fejlec', (event, url, headers) => {
+  const good = hostIn(event.senderFrame?.url, ['sfgame.net']) && GAME_REQUEST.test(url) && Array.isArray(headers) && headers.every(([name]) => /^pg-[a-z-]+$/i.test(name));
+  if (good) {
+    waitingHeaders.set(url, headers.map(([name, value]) => [String(name), String(value)]));
+    if (waitingHeaders.size > 50) waitingHeaders.delete(waitingHeaders.keys().next().value);
+  }
+  event.returnValue = good;
+});
+
+// ---------- Mérés ----------
+// A naplóba kerül minden fél másodpercnél lassabb kattintás: mennyi volt a szerver, a letöltés, és meddig volt foglalt a fő szál.
+const CLICK_WINDOW = 6000;
+const loads = new Map(); // azonosító -> futó kérés
+let click = null; // { at, loads, busy }
+const isGame = (url) => /\/(cmd|req)\.php/i.test(url);
+const shortName = (url) => {
+  const { pathname, searchParams } = new URL(url);
+  return isGame(url) ? searchParams.get('req') ?? 'php' : pathname.split('/').slice(-2).join('/').slice(-60);
+};
+function endClick() {
+  const c = click;
+  click = null;
+  if (!c) return;
+  const now = Date.now();
+  const all = c.loads.map((l) => ({ ...l, end: l.end || now })); // ami még fut, az eddig tartott
+  const end = Math.max(0, ...all.map((l) => l.end - c.at), ...c.busy.map(([from, ms]) => from + ms - c.at));
+  if (end < 500) return;
+  const ms = (v) => `${Math.round(v)} ms`;
+  const server = all.filter((l) => l.game);
+  const files = all.filter((l) => !l.game);
+  const slowest = [...files].sort((a, b) => (b.end - b.at) - (a.end - a.at)).slice(0, 3);
+  writeLog(`kattintás: ${ms(end)} | szerver: ${server.map((l) => `${l.method === 'GET' ? '' : `${l.method} `}${l.name} ${ms(l.end - l.at)} (+${Math.round(l.at - c.at)}-nál)`).join(', ') || '–'}`
+    + ` | letöltés: ${files.length ? `${files.length} fájl, ${(files.reduce((sum, l) => sum + l.size, 0) / 1e6).toFixed(1)} MB, gyorsítótárból ${files.filter((l) => l.cached).length}, utolsó kész: ${ms(Math.max(...files.map((l) => l.end - c.at)))}, leglassabb: ${slowest.map((l) => `${l.name} ${ms(l.end - l.at)}`).join('; ')}` : '–'}`
+    + ` | fő szál: ${c.busy.length ? `${ms(c.busy.reduce((sum, [, v]) => sum + v, 0))}, leghosszabb ${ms(Math.max(...c.busy.map(([, v]) => v)))}` : '–'}`);
+}
+function startClick() {
+  endClick();
+  const mine = { at: Date.now(), loads: [...loads.values()].filter((l) => l.game), busy: [] }; // a már futó játékkérés feltarthatja
+  click = mine;
+  setTimeout(() => { if (click === mine) endClick(); }, CLICK_WINDOW);
+}
+ipcMain.on('foglalt', (_event, list) => {
+  if (click && Array.isArray(list)) click.busy.push(...list.filter(([from, ms]) => from + ms > click.at).map(([from, ms]) => [Number(from), Number(ms)]));
+});
+
+function watchRequests() {
+  const { webRequest } = session.defaultSession;
+  const everything = { urls: ['https://*/*'] };
+  webRequest.onBeforeRequest(everything, ({ id, url, method }, answer) => {
+    answer({});
+    if (url.endsWith('#elore')) return; // a segéd előre töltése nem a te kattintásod
+    const load = { at: Date.now(), end: 0, size: 0, cached: false, game: isGame(url), method, name: shortName(url) };
+    loads.set(id, load);
+    click?.loads.push(load);
+  });
+  webRequest.onBeforeSendHeaders({ urls: ['https://*/cmd.php*'] }, (details, answer) => {
+    const extra = details.method === 'GET' && waitingHeaders.get(details.url);
+    if (!extra) return answer({});
+    waitingHeaders.delete(details.url);
+    return answer({ requestHeaders: { ...details.requestHeaders, ...Object.fromEntries(extra) } });
+  });
+  const end = ({ id, fromCache, responseHeaders, error }) => {
+    const load = loads.get(id);
+    loads.delete(id);
+    if (!load) return;
+    load.end = Date.now();
+    load.cached = Boolean(fromCache);
+    const length = Object.entries(responseHeaders ?? {}).find(([name]) => name.toLowerCase() === 'content-length')?.[1];
+    load.size = Number(Array.isArray(length) ? length[0] : length) || 0;
+    if (load.game && error && error !== 'net::OK') writeLog(`hibás kérés: ${load.method} ${load.name}, ${load.end - load.at} ms, ${error}`);
+    else if (load.game && load.end - load.at > 700 && !click?.loads.includes(load)) writeLog(`lassú kérés kattintás nélkül: ${load.name}, ${load.end - load.at} ms`);
+  };
+  webRequest.onCompleted(everything, end);
+  webRequest.onErrorOccurred(everything, end);
+}
 
 // ---------- Indítás ----------
 // Egyszerre csak egy példány futhat, különben két segéd dolgozna ugyanazokon az adatokon.
@@ -267,6 +351,7 @@ if (!app.requestSingleInstanceLock()) {
     // A játék oldala csak ennyit kérhet a gépedtől: vágólapra másolás, teljes képernyő, egér befogása.
     const allowed = ['clipboard-sanitized-write', 'fullscreen', 'pointerLock'];
     session.defaultSession.setPermissionRequestHandler((_contents, permission, answer) => answer(allowed.includes(permission)));
+    watchRequests();
     buildMenu();
     createGame();
     if (!settings.parancsikon && createShortcut()) { // csak egyszer: ha letörlöd, nem teszi vissza
